@@ -1,0 +1,69 @@
+# DeepSeek-V2-Lite-Chat: remoe.yaml with its model, data, placement, capacities and output folder.
+# ReMoE baseline (scripts/train_remoe.py): router-only fine-tuning for expert reuse, Zhu et al. 2026. Every setting
+# is listed; see ReMoEConfig in moe_offload/train/remoe.py. Same model, data and cache as train_gate.yaml; the
+# optimization follows the paper (Appendix E). Override single values per run: --set remoe_lambda_reuse=0.5
+
+# model and placement
+model: /data/gpfs/projects/punim2662/transformers/models_files/DeepSeek-V2-Lite-Chat
+device_map: cuda:0                # the whole model fits on one GPU (~30 GB bf16)
+gradient_checkpointing: true
+
+# data (scripts/build_dataset.py)
+dataset: /data/gpfs/projects/punim2662/transformers/data/deepseek_v2_lite_chat/chat_v1
+max_prompt_tokens: 512
+max_answer_tokens: 512
+
+# cache simulated during training
+capacity: 32                      # only for the logged miss rates: ReMoE never sees the cache
+policy: lru                       # lru or lfu
+cache_init: carry                 # carry the cache between sequences (like a server) or start each one empty
+mask_iterations: 1                # routing -> replay rounds per sequence (masks follow the current gates)
+eviction_scorer: ""               # learned eviction policy (scorer.pt from train_eviction.py) instead of policy
+init_checkpoint: ""               # start from a trained gate checkpoint (same gate settings) instead of from scratch
+
+# gate: linear (same cache bonus for every token), token_scaled (per-token strength from the hidden state and the
+# router's k/k+1 gap) or factored (configurable bonus + per-token strength from cache-aware features)
+gate_type: linear
+# factored gate only
+gate_bonus: diag_lowrank          # full | diag | diag_lowrank
+gate_bonus_rank: 8
+gate_features: [margin_to_cached, weakest_weight, misses_in_topk, topm_entropy]   # also available: gap
+gate_scale_hidden: false          # also scale by the raw hidden state (hidden_size more parameters per layer)
+feature_calibration_sequences: 32 # training sequences used to standardize the features
+
+# loss: KL(teacher || student) + lam * expected miss mass
+lam: 0.0                          # unused by ReMoE
+kl_positions: answer              # answer or all
+miss_loss: all                    # all: probability on every uncached expert; top_m: uncached share within the top-m
+miss_top_m: 16
+
+# optimization (only the gates' residency weights, unless train_hidden_weights)
+lr: 5.0e-5                        # the paper; write floats with a dot: YAML reads 1e-3 as a string
+weight_decay: 0.0
+steps: 2000                       # optimizer steps (the paper)
+grad_accum: 8                     # sequences per optimizer step
+grad_clip: 1.0
+train_hidden_weights: true        # the router weights are what ReMoE trains
+seed: 0
+
+# bookkeeping
+log_every: 10
+eval_every: 250
+eval_sequences: 64
+save_every: 250
+output_dir: /data/gpfs/projects/punim2662/transformers/outputs/runs/deepseek_v2_lite_chat/remoe
+
+# ReMoE objective: L_LM + kl * Trust + reuse * Reuse + smooth * Smooth + lag * Lag + ws * WorkingSet (per layer)
+remoe_lambda_kl: 0.45
+remoe_lambda_reuse: 0.2
+remoe_lambda_smooth: 0.05
+remoe_lambda_lag: 0.05
+remoe_lambda_ws: 0.01
+remoe_reuse_warmup: 400           # steps for the reuse term to reach full weight
+remoe_loc_warmup: 800             # steps for smooth / lag / working set to reach full weight
+remoe_lags: [1, 2, 4, 8, 16]
+remoe_window: 16                  # working-set window W (not given in the paper)
+remoe_lm_loss: ce                 # ce: next-token cross entropy (the paper); kl: KL to the original model
+remoe_positions: all              # all tokens (the paper) or answer (decode tokens only)
+lr_warmup: 200                    # then linear decay to zero
+remoe_eval_capacities: [16, 32]   # LRU miss rates logged at validation

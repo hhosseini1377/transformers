@@ -1,0 +1,23 @@
+# Shared settings for comparing the HF baseline (notebooks/baseline.ipynb) with offloading (notebooks/offload.ipynb).
+# Every setting is listed so the file documents the whole run; see moe_offload/config.py for the defaults.
+# Changing a load-time setting (model, device, capacity, policy, gate, scratch_slots) needs a model reload.
+
+# model and placement
+model: /data/gpfs/projects/punim2662/transformers/models_files/Qwen3.6-35B-A3B
+device: cuda:0          # same single GPU for both setups
+
+# generation
+prompt: Explain why the sky is blue in three sentences.
+new_tokens: 128
+do_sample: false        # greedy, so runs are deterministic and comparable
+enable_thinking: false
+seed: 0
+
+# offloading (ignored by the baseline)
+capacity: 64            # experts cached on the GPU per layer (of 256)
+policy: lru             # lru or lfu
+gate: true              # CacheAwareRouter instead of the original routers
+scratch_slots: 16
+
+# outputs
+output_dir: /data/gpfs/projects/punim2662/transformers/outputs/runs/benchmarks

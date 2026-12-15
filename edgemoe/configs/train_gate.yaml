@@ -1,0 +1,52 @@
+# Training the cache-aware gates (scripts/train_gate.py). Every setting is listed; see TrainConfig in
+# moe_offload/config.py for what each does. Override single values per run: --set lam=0.3
+
+# model and placement
+model: /data/gpfs/projects/punim2662/transformers/models_files/Qwen3.6-35B-A3B
+device_map: auto                  # all experts on the GPUs (~70 GB bf16): use 2 x A100 80 GB
+gradient_checkpointing: true
+
+# data (scripts/build_dataset.py)
+dataset: /data/gpfs/projects/punim2662/transformers/data/chat_v1
+max_prompt_tokens: 512
+max_answer_tokens: 512
+
+# cache simulated during training
+capacity: 64                      # experts cached per layer (of 256)
+policy: lru                       # lru or lfu
+cache_init: carry                 # carry the cache between sequences (like a server) or start each one empty
+mask_iterations: 1                # routing -> replay rounds per sequence (masks follow the current gates)
+eviction_scorer: ""               # learned eviction policy (scorer.pt from train_eviction.py) instead of policy
+init_checkpoint: ""               # start from a trained gate checkpoint (same gate settings) instead of from scratch
+
+# gate: linear (same cache bonus for every token), token_scaled (per-token strength from the hidden state and the
+# router's k/k+1 gap) or factored (configurable bonus + per-token strength from cache-aware features)
+gate_type: linear
+# factored gate only
+gate_bonus: diag_lowrank          # full | diag | diag_lowrank
+gate_bonus_rank: 8
+gate_features: [margin_to_cached, weakest_weight, misses_in_topk, topm_entropy]   # also available: gap
+gate_scale_hidden: false          # also scale by the raw hidden state (2048 more parameters per layer)
+feature_calibration_sequences: 32 # training sequences used to standardize the features
+
+# loss: KL(teacher || student) + lam * expected miss mass
+lam: 0.1
+kl_positions: answer              # answer or all
+miss_loss: all                    # all: probability on every uncached expert; top_m: uncached share within the top-m
+miss_top_m: 16
+
+# optimization (only the gates' residency weights, unless train_hidden_weights)
+lr: 1.0e-3                        # write floats with a dot: YAML reads 1e-3 as a string
+weight_decay: 0.0
+steps: 3000                       # optimizer steps
+grad_accum: 8                     # sequences per optimizer step
+grad_clip: 1.0
+train_hidden_weights: false
+seed: 0
+
+# bookkeeping
+log_every: 10
+eval_every: 500
+eval_sequences: 64
+save_every: 500
+output_dir: /data/gpfs/projects/punim2662/transformers/outputs/runs/factored_lru

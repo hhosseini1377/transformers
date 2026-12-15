@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edgemoe"
+version = "0.0.1"
+description = "Cache-aware routing and expert offloading for MoE models"
+requires-python = ">=3.10"
+# transformers is intentionally not listed: this package runs against the forked
+# transformers in this repo (installed editable). Listing it here could let pip
+# replace the fork with a PyPI release.
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["moe_offload*"]
+
+[tool.pytest.ini_options]
+# makes edgemoe/ the pytest rootdir, so the transformers repo's root conftest.py is not loaded
+testpaths = ["tests"]
