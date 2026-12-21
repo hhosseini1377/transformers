@@ -4,7 +4,7 @@
 # SBATCH --qos=feit
 #SBATCH --qos=gpgpudeeplearn
 #SBATCH --constraint=dlg5
-#SBATCH --gres=gpu:4
+#SBATCH --gres=gpu:2
 #SBATCH --time=14-00:00:00
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=150GB
