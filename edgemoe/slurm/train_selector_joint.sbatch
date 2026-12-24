@@ -3,28 +3,19 @@
 # resumes the run. Evaluate the result with the exact evaluator (method option "selector"). Submit from the repo root:
 #   MODEL=deepseek CAP=32 LAM=0.5 sbatch edgemoe/slurm/train_selector_joint.sbatch            # B: factored gate
 #   MODEL=deepseek CAP=32 LAM=0.5 GATE=orig sbatch edgemoe/slurm/train_selector_joint.sbatch  # A: original gate
-#   MODEL=qwen ... sbatch --gres=gpu:A100:2 edgemoe/slurm/train_selector_joint.sbatch         # Qwen needs 2 GPUs
+#   MODEL=qwen ... sbatch --gres=gpu:2 edgemoe/slurm/train_selector_joint.sbatch         # Qwen needs 2 GPUs
 #   smoke test: TAG=smoke STEPS=8 START=4 EXTRA="joint_warmup_steps=2 eval_every=4 eval_sequences=4" ...
 #SBATCH --nodes 1
-#SBATCH --partition=feit-gpu-a100
-#SBATCH --qos=feit
-#SBATCH --gres=gpu:A100:1
+#SBATCH --partition=A100
+#SBATCH --qos=gpua100
+#SBATCH --gres=gpu:1
 #SBATCH --time=2-00:00:00
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=128GB
-#SBATCH -A punim2662
 #SBATCH --output=outputs/train_selector_joint_%j.out
 
-if [ -n "$SLURM_JOB_ID" ] && command -v module > /dev/null; then  # also runs with bash on GPUs you hold
-    module purge
-    module load GCCcore/11.3.0
-    module load CUDA/12.4.1
-    module load Miniconda3/23.10.0-1
-    source "$(conda info --base)/etc/profile.d/conda.sh"
-    conda activate edgemoe
-fi
-cd /data/gpfs/projects/punim2662/transformers
-PY=/data/gpfs/projects/punim2662/conda-envs/edgemoe/bin/python
+cd /home/adeltoosi/transformers
+PY=/home/adeltoosi/transformers/.venv/bin/python
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 set -o pipefail
 source edgemoe/slurm/model_env.sh  # MODEL=qwen (default) or deepseek
@@ -52,6 +43,3 @@ if [ ! -f $DIR/train.done ]; then
 fi
 echo "ALL DONE $(date)"
 
-##DO NOT ADD/EDIT BEYOND THIS LINE##
-##Job monitor command to list the resource usage
-my-job-stats -a -n -s

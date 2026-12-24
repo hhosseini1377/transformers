@@ -186,3 +186,11 @@ test-results/
 # AI agent local setup artifacts
 /.agents/skills
 /.claude/skills
+
+# slurm files
+slurm-*.out
+*.slurm
+
+# local model weights and run outputs (links to NFS)
+/models_files
+/outputs

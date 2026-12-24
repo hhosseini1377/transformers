@@ -1,20 +1,19 @@
 #!/bin/bash
 # All gate + scorer + selector runs of one model in a single job: one run per GPU, each GPU working through its share of
 # the (capacity, lambda) list in order. Each run is train_selector_joint.sbatch run with bash (resumes, skips finished
-# runs), so resubmitting this job continues where it stopped. Submit from the repo root:
-#   MODEL=deepseek sbatch edgemoe/slurm/train_selector_joint_all.sbatch
-#   MODEL=deepseek CAPS="32 16" LAMS="0.1 0.5 1.0 2.0" sbatch edgemoe/slurm/train_selector_joint_all.sbatch
+# runs), so resubmitting this job continues where it stopped. Nodes here have 2 GPUs, so submit one job per capacity:
+#   MODEL=deepseek CAPS=32 sbatch edgemoe/slurm/train_selector_joint_all.sbatch
+#   MODEL=deepseek CAPS=16 sbatch edgemoe/slurm/train_selector_joint_all.sbatch
 #SBATCH --nodes 1
-#SBATCH --partition=deeplearn
-#SBATCH --qos=gpgpudeeplearn
-#SBATCH --gres=gpu:A100:4
+#SBATCH --partition=A100
+#SBATCH --qos=gpua100
+#SBATCH --gres=gpu:2
 #SBATCH --time=2-00:00:00
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=256GB
-#SBATCH -A punim2662
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=100GB
 #SBATCH --output=outputs/train_selector_joint_all_%j.out
 
-cd /data/gpfs/projects/punim2662/transformers
+cd /home/adeltoosi/transformers
 export MODEL=${MODEL:-deepseek}
 CAPS=${CAPS:-"32 16"}
 LAMS=${LAMS:-"0.1 0.5 1.0 2.0"}
@@ -37,6 +36,3 @@ for ((g = 0; g < NUM_GPUS; g++)); do worker $g & done
 wait
 echo "ALL DONE $(date)"
 
-##DO NOT ADD/EDIT BEYOND THIS LINE##
-##Job monitor command to list the resource usage
-my-job-stats -a -n -s

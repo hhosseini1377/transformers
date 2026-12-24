@@ -103,6 +103,23 @@ class TauSelector(nn.Module):
         return scores.argmax(-1) + 1
 
 
+class FixedTau(nn.Module):
+    """The same τ for every token and layer, with `TauSelector`'s interface and nothing to train."""
+
+    def __init__(self, num_layers: int, top_k: int, tau: int):
+        super().__init__()
+        if not 1 <= tau <= top_k:
+            raise ValueError(f"tau must be in 1..{top_k}, got {tau}")
+        self.config = {"num_layers": num_layers, "top_k": top_k, "fixed_tau": tau}
+        self.num_layers, self.top_k, self.tau = num_layers, top_k, tau
+
+    def scores(self, logits: torch.Tensor, resident: torch.Tensor, layer) -> tuple[torch.Tensor, ...]:
+        _, index = ranked(logits.detach(), self.top_k)
+        scores = torch.full(index.shape, -1e4, device=index.device)  # P(τ) is exactly 1 after the softmax
+        scores[..., self.tau - 1] = 0.0
+        return scores, index, resident.gather(-1, index)
+
+
 def save_selector(selector: TauSelector, path, **extra) -> None:
     torch.save({"config": selector.config, "state": selector.state_dict(), **extra}, path)
 
@@ -111,6 +128,7 @@ def load_selector(path, device="cpu") -> TauSelector:
     saved = torch.load(path, map_location="cpu", weights_only=False)
     if "selector" in saved:  # a training checkpoint
         saved = {"config": saved["selector_config"], "state": saved["selector"]}
-    selector = TauSelector(**saved["config"])
+    selector = (FixedTau if "fixed_tau" in saved["config"] else TauSelector)(
+        **{{"fixed_tau": "tau"}.get(k, k): v for k, v in saved["config"].items()})
     selector.load_state_dict(saved["state"])
     return selector.to(device).eval()

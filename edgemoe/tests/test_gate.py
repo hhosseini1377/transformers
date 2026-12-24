@@ -205,7 +205,7 @@ def factored_gate(resident_experts, **options):
 ALL_DEFAULT_FEATURES = ["margin_to_cached", "weakest_weight", "misses_in_topk", "topm_entropy"]
 
 
-@pytest.mark.parametrize("bonus", ["full", "diag", "diag_lowrank"])
+@pytest.mark.parametrize("bonus", ["full", "diag", "diag_lowrank", "stand_in"])
 @pytest.mark.parametrize("features", [[], ["gap"], ALL_DEFAULT_FEATURES])
 def test_factored_starts_as_the_original_router(bonus, features):
     router = base_router()
@@ -227,6 +227,49 @@ def test_factored_bonus_formulas():
     expected = r * lowrank.bonus_diag + (r @ lowrank.bonus_v) @ lowrank.bonus_u.T
     torch.testing.assert_close(lowrank.bonus(r), expected)
     assert lowrank.bonus_v.shape == (NUM_EXPERTS, 3)
+
+
+def test_stand_in_moves_score_from_missing_to_cached_candidates(monkeypatch):
+    import moe_offload.gate as gate_module
+
+    monkeypatch.setattr(gate_module, "CANDIDATE_TOP_M", 4)
+    gate = factored_gate([0], bonus="stand_in", bonus_rank=3, scale_features=[])
+    with torch.no_grad():
+        gate.bonus_diag.normal_()
+        gate.bonus_u.normal_()
+        gate.bonus_v.normal_()
+    logits = torch.stack([torch.randperm(NUM_EXPERTS).float() * 0.3 for _ in range(5)])
+    r = (torch.rand(5, NUM_EXPERTS) > 0.5).float()
+    got = gate.bonus(r, logits) - r * gate.bonus_diag
+    s = (gate.bonus_u @ gate.bonus_v.T).clamp(min=0)  # s[j, i]: j stands in for i
+    expected = torch.zeros(5, NUM_EXPERTS)
+    for t in range(5):
+        candidates = logits[t].topk(4).indices.tolist()
+        for i in candidates:
+            for j in candidates:
+                if not r[t, i] and r[t, j]:
+                    moved = torch.exp(logits[t, i] - logits[t].max()) * s[j, i]
+                    expected[t, j] += moved
+                    expected[t, i] -= moved
+        outside = [e for e in range(NUM_EXPERTS) if e not in candidates]
+        assert (got[t, outside] == 0).all()
+    torch.testing.assert_close(got, expected)
+    torch.testing.assert_close(got.sum(-1), torch.zeros(5), atol=1e-5, rtol=0)
+    with pytest.raises(ValueError, match="logits"):
+        gate.bonus(r)
+
+
+def test_stand_in_trains_from_its_zero_start():
+    gate = factored_gate([0, 1, 4], bonus="stand_in")
+    hidden = torch.randn(16, HIDDEN)
+    optimizer = torch.optim.AdamW(gate.residency_parameters(), lr=0.01)
+    for _ in range(3):
+        optimizer.zero_grad()
+        logits = gate(hidden)[0]
+        F.softmax(logits, -1)[:, [2, 3, 5, 6, 7]].sum().backward()  # push probability onto the cached experts
+        optimizer.step()
+    assert all(p.grad.abs().sum() > 0 for p in (gate.bonus_u, gate.bonus_v, gate.bonus_diag))
+    assert (gate.bonus_u @ gate.bonus_v.T).max() > 0
 
 
 def test_feature_values_on_a_hand_made_example():

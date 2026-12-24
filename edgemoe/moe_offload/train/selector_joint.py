@@ -18,6 +18,15 @@ Schedule: gate steps under LRU until `joint_warmup_steps`, then the scorer evict
 switches on at `selector_start` (P(τ = k) = `selector_init_keep` at first, so it starts close to the joint model). Before
 that the loss and every decision are exactly those of joint training.
 
+`skip_loss` picks the miss term once the selector is on (the KL is the same in all three):
+  "prob"       the loss above (default): one term, trains gate and selector, each load weighted by its probability
+  "count"      every load costs 1/k (the counted miss rate), split so each part trains one module:
+                   lam * soft count of the gate's uncached picks * q (q fixed)  +  lam_skip * uncached top-k * q
+  "count_all"  "count", but the gate pays for an uncached pick whether or not the selector skips it (no q)
+
+`fixed_tau` > 0 trains without a learned selector: that τ skips from the first step on (in the cache replay, the model's
+output, the eviction labels and the miss term, which then counts only what is loaded: uncached experts in the top τ).
+
 `selector_train_gate=false` freezes the gate at the original router (experiment A: original gate + scorer + selector).
 
 Approximation, as for the gate's masks: the routing pass (a) does not apply the skips (they are only known after the
@@ -33,7 +42,7 @@ import torch
 import torch.nn.functional as F
 
 from ..config import _load
-from ..selector import TauSelector, keep_probs, runs, save_selector
+from ..selector import FixedTau, TauSelector, keep_probs, runs, save_selector
 from .eviction import NEVER_STEPS, _collect, concat
 from .eviction_replay import LearnedReplay, router_probs
 from .joint import JointConfig, JointTrainer
@@ -51,6 +60,10 @@ class SelectorConfig(JointConfig):
     selector_start: int = 300  # gate step at which the selector switches on (after the scorer's warm-up)
     selector_init_keep: float = 0.95  # P(τ = k) when it switches on
     selector_train_gate: bool = True  # false: the gate stays the original router (only scorer and selector train)
+    fixed_tau: int = 0  # > 0: no learned selector, this τ for every token and layer from step 0
+    skip_loss: str = "prob"  # miss term with the selector on: "prob", "count" or "count_all" (see the module docstring)
+    lam_skip: float = -1.0  # count losses: weight of the selector's part; negative: same as lam
+    skip_temperature: float = 1.0  # count losses: softness, in logits, of the gate's top-k membership
 
     def __post_init__(self):
         super().__post_init__()
@@ -58,6 +71,16 @@ class SelectorConfig(JointConfig):
             raise ValueError("selector_start must be >= 0")
         if not 0 < self.selector_init_keep < 1:
             raise ValueError("selector_init_keep must be in (0, 1)")
+        if self.fixed_tau < 0:
+            raise ValueError("fixed_tau must be >= 0 (0: a learned selector)")
+        if self.fixed_tau and not self.selector_train_gate:
+            raise ValueError("fixed_tau with a frozen gate leaves nothing to train")
+        if self.skip_loss not in ("prob", "count", "count_all"):
+            raise ValueError("skip_loss must be 'prob', 'count' or 'count_all'")
+        if self.skip_loss == "prob" and self.lam_skip >= 0:
+            raise ValueError("lam_skip only applies to skip_loss 'count' and 'count_all'")
+        if self.skip_temperature <= 0:
+            raise ValueError("skip_temperature must be > 0")
 
 
 def load_selector_config(name_or_path="train_gate", **overrides) -> SelectorConfig:
@@ -185,6 +208,50 @@ def expected_miss_kept(record, masks, positions, keep, top_m: int | None = None)
     return torch.stack(per_layer).mean()
 
 
+def soft_topk(logits: torch.Tensor, k: int, temperature: float = 1.0) -> torch.Tensor:
+    """Soft top-k membership in (0, 1), summing to k over the last dim: sigmoid((logit - t) / temperature), with the
+    threshold t solved per row. Gradients include t's, so raising a cached expert's logit pushes the others out."""
+    x = logits.float() / temperature
+    if k >= x.shape[-1]:
+        return torch.ones_like(x)
+    with torch.no_grad():
+        lo, hi = x.min(-1, keepdim=True).values - 20.0, x.max(-1, keepdim=True).values + 20.0
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            over = torch.sigmoid(x - mid).sum(-1, keepdim=True) > k
+            lo, hi = torch.where(over, mid, lo), torch.where(over, hi, mid)
+        t = (lo + hi) / 2
+        m = torch.sigmoid(x - t)
+        slope = (m * (1 - m)).sum(-1, keepdim=True).clamp_min(1e-6)
+    # one Newton step from the solution: leaves t's value and gives it the implicit gradient
+    t = t + (torch.sigmoid(x - t).sum(-1, keepdim=True) - k) / slope
+    return torch.sigmoid(x - t)
+
+
+def count_miss_terms(record, masks, positions, keep, k: int, top_m: int | None = None, temperature: float = 1.0,
+                     gate_pays_skipped: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(gate term, selector term)`, both misses per top-k slot where every load costs the same.
+
+    Gate: soft count of uncached picks (`soft_topk` among the `top_m` highest logits), times q unless
+    `gate_pays_skipped`; q is detached, so this trains only the gate. Selector: q summed over the uncached experts of
+    the actual top-k; trains only the selector (its inputs are detached from the gate).
+    """
+    gate_terms, selector_terms = [], []
+    for layer in range(masks.shape[0]):
+        logits = record[layer]["logits"].float()
+        pos = positions.to(logits.device)
+        logits, indices = logits[pos], record[layer]["indices"][pos]
+        uncached = (~masks[layer].to(logits.device)).expand(pos.shape[0], logits.shape[-1])[pos].float()
+        q = keep[layer].to(logits.device)[pos]
+        selector_terms.append((uncached * q).gather(-1, indices).mean().to(masks.device))
+        cost = uncached if gate_pays_skipped else uncached * q.detach()
+        if top_m is not None:
+            logits, top_idx = logits.topk(top_m, dim=-1)
+            cost = cost.gather(-1, top_idx)
+        gate_terms.append(((soft_topk(logits, k, temperature) * cost).sum(-1) / k).mean().to(masks.device))
+    return torch.stack(gate_terms).mean(), torch.stack(selector_terms).mean()
+
+
 # -- trainer --------------------------------------------------------------------------------------------------------
 
 
@@ -192,9 +259,13 @@ class SelectorTrainer(JointTrainer):
     """`JointTrainer` (gate + scorer) with the τ selector trained in the same gradient step as the gate."""
 
     def __init__(self, model, runtime, cfg: SelectorConfig, train_data, val_data, run_dir: Path):
-        self.selector = TauSelector(runtime.residency.num_layers, runtime.gates[0].top_k, hidden=cfg.selector_hidden,
-                                    layer_dim=cfg.selector_layer_dim, init_keep=cfg.selector_init_keep)
-        self.selector_active = False
+        num_layers, top_k = runtime.residency.num_layers, runtime.gates[0].top_k
+        if cfg.fixed_tau:
+            self.selector = FixedTau(num_layers, top_k, cfg.fixed_tau)
+        else:
+            self.selector = TauSelector(num_layers, top_k, hidden=cfg.selector_hidden,
+                                        layer_dim=cfg.selector_layer_dim, init_keep=cfg.selector_init_keep)
+        self.selector_active = cfg.fixed_tau > 0
         self._skip: dict | None = None  # set during the passes that apply the replay's skips (read by the hook)
         self._replayed = None  # the last replay result (compute_masks -> sequence_losses)
         super().__init__(model, runtime, cfg, train_data, val_data, run_dir)
@@ -204,7 +275,9 @@ class SelectorTrainer(JointTrainer):
             for p in gate_params:
                 p.requires_grad_(False)
             gate_params = []
-        groups = [{"params": list(self.selector.parameters()), "lr": cfg.selector_lr, "weight_decay": 0.0}]
+        groups = []
+        if not cfg.fixed_tau:
+            groups.append({"params": list(self.selector.parameters()), "lr": cfg.selector_lr, "weight_decay": 0.0})
         if gate_params:
             groups.insert(0, {"params": gate_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay})
         self.params = gate_params + list(self.selector.parameters())
@@ -294,8 +367,16 @@ class SelectorTrainer(JointTrainer):
                     student = self._forward(input_ids, logits_to_keep)[:-1]
                 kl = kl_per_position(student, teacher.to(student.device)).mean()
                 top_m = self.cfg.miss_top_m if self.cfg.miss_loss == "top_m" else None
-                miss = expected_miss_kept(record, masks, miss_positions, self._skip["q"], top_m=top_m)
-                loss = kl.to(miss.device) + self.cfg.lam * miss
+                selector_miss = None
+                if self.cfg.skip_loss == "prob":
+                    miss = expected_miss_kept(record, masks, miss_positions, self._skip["q"], top_m=top_m)
+                    loss = kl.to(miss.device) + self.cfg.lam * miss
+                else:
+                    miss, selector_miss = count_miss_terms(
+                        record, masks, miss_positions, self._skip["q"], k, top_m, self.cfg.skip_temperature,
+                        gate_pays_skipped=self.cfg.skip_loss == "count_all")
+                    lam_skip = self.cfg.lam_skip if self.cfg.lam_skip >= 0 else self.cfg.lam
+                    loss = kl.to(miss.device) + self.cfg.lam * miss + lam_skip * selector_miss
                 if backward:
                     (loss / self.cfg.grad_accum).backward()
         finally:
@@ -320,6 +401,8 @@ class SelectorTrainer(JointTrainer):
             "skip_rate": torch.stack(skip).mean().item(),  # share of top-k slots skipped
             "mean_tau": replayed.tau.float().mean().item(),
         }
+        if selector_miss is not None:
+            metrics["selector_miss"] = selector_miss.item()
         if "scale" in record[0]:
             scales = [record[layer]["scale"][miss_positions.to(record[layer]["scale"].device), 0] for layer in record]
             metrics["gate_scale"] = torch.stack([s.float().mean().cpu() for s in scales]).mean().item()

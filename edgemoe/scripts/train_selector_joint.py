@@ -3,6 +3,9 @@
     # experiment B: factored gate + scorer + selector
     python -u edgemoe/scripts/train_selector_joint.py --config deepseek_train_gate \
         --set gate_type=factored miss_loss=top_m lam=0.5 capacity=32
+    # no selector: gate + scorer trained with a fixed tau (gate_bonus=stand_in: the candidate-aware gate)
+    python -u edgemoe/scripts/train_selector_joint.py --config deepseek_train_gate \
+        --set gate_type=factored gate_bonus=stand_in miss_loss=top_m lam=0.1 capacity=32 fixed_tau=3
     # experiment A: original gate (frozen) + scorer + selector
     python -u edgemoe/scripts/train_selector_joint.py --config deepseek_train_gate \
         --set gate_type=factored miss_loss=top_m lam=0.5 capacity=32 selector_train_gate=false
@@ -46,6 +49,8 @@ def main(argv=None):
             cfg = dataclasses.replace(cfg, output_dir=runs_dir("selector_joint", cfg.model))
         which = "gate" if cfg.selector_train_gate else "orig"
         name = f"sel_{which}_lam{cfg.lam}_{capacity_name(cfg.capacity)}"
+        if cfg.fixed_tau:
+            name = f"tau{cfg.fixed_tau}_{cfg.gate_bonus}_lam{cfg.lam}_{capacity_name(cfg.capacity)}"
         run_dir = Path(cfg.output_dir) / f"{datetime.now():%Y%m%d-%H%M%S}_{name}"
         run_dir.mkdir(parents=True)
         with open(run_dir / "config.json", "w") as f:

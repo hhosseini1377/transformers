@@ -4,12 +4,12 @@
 # moe_offload/config.py for what each does. Override single values per run: --set lam=0.3
 
 # model and placement
-model: /data/gpfs/projects/punim2662/transformers/models_files/DeepSeek-V2-Lite-Chat
+model: /home/adeltoosi/transformers/models_files/DeepSeek-V2-Lite-Chat
 device_map: cuda:0                # the whole model fits on one GPU (~30 GB bf16)
 gradient_checkpointing: true
 
 # data (scripts/build_dataset.py)
-dataset: /data/gpfs/projects/punim2662/transformers/data/deepseek_v2_lite_chat/chat_v1
+dataset: /home/adeltoosi/transformers/data/deepseek_v2_lite_chat/chat_v1
 max_prompt_tokens: 512
 max_answer_tokens: 512
 
@@ -51,4 +51,4 @@ log_every: 10
 eval_every: 500
 eval_sequences: 64
 save_every: 500
-output_dir: /data/gpfs/projects/punim2662/transformers/outputs/runs/deepseek_v2_lite_chat/factored_lru
+output_dir: /home/adeltoosi/transformers/outputs/runs/deepseek_v2_lite_chat/factored_lru

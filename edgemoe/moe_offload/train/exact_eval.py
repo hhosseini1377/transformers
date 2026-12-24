@@ -35,7 +35,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..gate import CacheAwareRouter, router_routing
+from ..gate import LOW_RANK_BONUSES, CacheAwareRouter, router_routing, stand_in_shift
 from ..selector import load_selector, runs as selector_runs, selector_inputs
 from .cecar import CecarCaches, LruScores, cecar_select, load_cecar
 from .eviction_replay import LearnedReplay, router_probs
@@ -66,9 +66,9 @@ class _Gates:
                 raise ValueError("All gates evaluated together need the same structure")
             if s.get("w_hidden") is not None:
                 raise NotImplementedError("Gates with trained hidden weights are not supported")
-        if config["gate_type"] != "factored" or config.get("bonus", "diag_lowrank") != "diag_lowrank" \
+        if config["gate_type"] != "factored" or config.get("bonus", "diag_lowrank") not in LOW_RANK_BONUSES \
                 or config.get("scale_hidden"):
-            raise NotImplementedError(f"Only factored diag_lowrank gates without scale_hidden, got {config}")
+            raise NotImplementedError(f"Only factored diag_lowrank or stand_in gates without scale_hidden, got {config}")
         with torch.device("meta"):  # only its feature code is used
             self.proto = CacheAwareRouter(hidden_dim, num_experts, top_k, **config)
         rank = self.proto.config["bonus_rank"]
@@ -87,7 +87,10 @@ class _Gates:
         """`hidden_logits [m, T, E]`, `resident [m, E]` -> the gated logits."""
         p = self.p
         r = resident.float()
-        bonus = r * p["bonus_diag"] + torch.einsum("me,mef,mgf->mg", r, p["bonus_v"], p["bonus_u"])
+        if self.proto.config["bonus"] == "stand_in":
+            bonus = (r * p["bonus_diag"])[:, None] + stand_in_shift(hidden_logits, r[:, None], p["bonus_u"], p["bonus_v"])
+        else:
+            bonus = (r * p["bonus_diag"] + torch.einsum("me,mef,mgf->mg", r, p["bonus_v"], p["bonus_u"]))[:, None]
         scale = torch.ones(*hidden_logits.shape[:2], 1, device=r.device)
         if self.any_gate:
             m, t, e = hidden_logits.shape
@@ -95,7 +98,7 @@ class _Gates:
             raw = (raw.view(m, t, -1) - p["feature_mean"][:, None]) / p["feature_std"][:, None]
             pre = (raw * p["scale_weights"][:, None]).sum(-1) + p["scale_bias"][:, None]
             scale = torch.where(self.fixed[:, None, None], scale, F.softplus(pre)[..., None])
-        return (hidden_logits.float() + scale * bonus[:, None]).to(hidden_logits.dtype)
+        return (hidden_logits.float() + scale * bonus).to(hidden_logits.dtype)
 
 
 class _Router(nn.Module):

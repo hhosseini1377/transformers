@@ -49,16 +49,16 @@ def tiny_qwen():
     return model
 
 
-def gated(model, seed, strength):
+def gated(model, seed, strength, bonus="diag_lowrank"):
     """`model` with random factored gates and a live simulated LRU cache."""
     runtime = attach(model, capacity=CAPACITY, mode="simulated", policy="lru")
-    attach_gate(model, runtime, gate_type="factored")
+    attach_gate(model, runtime, gate_type="factored", bonus=bonus)
     torch.manual_seed(seed)
     with torch.no_grad():
         for gate in runtime.gates:
             gate.bonus_diag.normal_(strength, 0.5)
-            gate.bonus_u.normal_(0, 0.3)
-            gate.bonus_v.normal_(0, 0.3)
+            gate.bonus_u.normal_(0, 1.0 if bonus == "stand_in" else 0.3)
+            gate.bonus_v.normal_(0, 1.0 if bonus == "stand_in" else 0.3)
             gate.scale_weights.normal_(0, 0.5)
             gate.feature_mean.normal_()
             gate.feature_std.uniform_(0.5, 2)
@@ -82,12 +82,13 @@ def live_reference(model, runtime, plain, data):
     return kls, rates
 
 
+@pytest.mark.parametrize("bonus", ["diag_lowrank", "stand_in"])
 @pytest.mark.parametrize("build", [tiny_deepseek, tiny_qwen])
-def test_gates_match_the_live_cache(build, tmp_path):
+def test_gates_match_the_live_cache(build, bonus, tmp_path):
     plain, data, methods, expected = loud(build()), sequences(), [], []
     for i, strength in enumerate((0.5, 3.0)):
         model = copy.deepcopy(plain)
-        runtime = gated(model, i, strength)
+        runtime = gated(model, i, strength, bonus)
         torch.save({"gates": gate_state(runtime)}, tmp_path / f"{i}.pt")
         methods.append({"name": f"gate{i}", "kind": "gate", "checkpoint": str(tmp_path / f"{i}.pt")})
         expected.append(live_reference(model, runtime, plain, data))

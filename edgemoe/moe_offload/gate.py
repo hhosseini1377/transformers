@@ -11,15 +11,37 @@ from torch import nn
 
 
 GATE_TYPES = ("linear", "token_scaled", "factored")
-BONUS_TYPES = ("full", "diag", "diag_lowrank")
+BONUS_TYPES = ("full", "diag", "diag_lowrank", "stand_in")
+LOW_RANK_BONUSES = ("diag_lowrank", "stand_in")  # the types with bonus_u and bonus_v
 # per-token features the factored gate can scale its cache bonus with (all computed from the original router's
 # logits and the residency, detached)
 FEATURES = ("margin_to_cached", "weakest_weight", "misses_in_topk", "topm_entropy", "gap")
 DEFAULT_FEATURES = ("margin_to_cached", "weakest_weight", "misses_in_topk", "topm_entropy")
 FEATURE_TOP_M = 16  # experts considered by `topm_entropy`
+CANDIDATE_TOP_M = 16  # the token's candidates in the "stand_in" bonus
 MARGIN_CAP = 20.0  # `margin_to_cached` when no cached expert lies outside the top-k
 # softplus(SOFTPLUS_INV_ONE) == 1: scaled gates start with a scale of exactly 1
 SOFTPLUS_INV_ONE = math.log(math.e - 1)
+
+
+def stand_in_shift(hidden_logits: torch.Tensor, resident: torch.Tensor, u: torch.Tensor, v: torch.Tensor):
+    """Moves score from the experts a token wants but that are not cached to cached candidates that can replace them.
+
+    Among the token's `CANDIDATE_TOP_M` best experts by the original router's logits, each uncached expert i gives
+    `want_i * S[j, i]` to every cached one j: i loses what the j gain, so the shift sums to 0. `want_i = p_i / p_top1` is
+    how much the token wants i before any cache bonus (detached), `S = max(u @ v.T, 0)` how well j stands in for i.
+    Experts outside the candidates neither give nor receive.
+
+    `hidden_logits [..., T, E]`, `resident` float broadcastable to it, `u`, `v` `[..., E, rank]` -> `[..., T, E]`.
+    """
+    logits = hidden_logits.detach().float()
+    values, index = logits.topk(min(CANDIDATE_TOP_M, logits.shape[-1]), dim=-1)
+    zeros = torch.zeros_like(logits)
+    want = zeros.scatter(-1, index, torch.exp(values - values[..., :1]))
+    missing = want * (1.0 - resident)
+    cached = zeros.scatter(-1, index, 1.0) * resident
+    s = (u @ v.transpose(-1, -2)).clamp(min=0.0)  # at u = 0 clamp still passes gradients, so training can start
+    return cached * (missing @ s.transpose(-1, -2)) - missing * (cached @ s)
 
 
 def gate_config(
@@ -55,7 +77,7 @@ def gate_config(
     return {
         "gate_type": "factored",
         "bonus": bonus,
-        "bonus_rank": bonus_rank if bonus == "diag_lowrank" else 0,
+        "bonus_rank": bonus_rank if bonus in LOW_RANK_BONUSES else 0,
         "scale_features": list(scale_features),
         "scale_hidden": bool(scale_hidden),
     }
@@ -100,6 +122,8 @@ class CacheAwareRouter(nn.Module):
         bonus `"full"`:         residency @ w_residency.T
         bonus `"diag"`:         residency * bonus_diag                  (each cached expert its own bonus)
         bonus `"diag_lowrank"`: residency * bonus_diag + (residency @ bonus_v) @ bonus_u.T   (rank `bonus_rank`)
+        bonus `"stand_in"`:     residency * bonus_diag + `stand_in_shift(...)`: score moves from uncached experts the
+                                token wants to cached candidates that can replace them (rank `bonus_rank`)
         scale: softplus(standardized(features) @ scale_weights [+ hidden_state @ scale_hidden] + scale_bias),
                or 1 with no features and no hidden term. Features (see `FEATURES`):
           margin_to_cached  original k-th logit minus the best cached expert outside the top-k (can a miss be avoided
@@ -144,7 +168,7 @@ class CacheAwareRouter(nn.Module):
             self.w_residency = nn.Parameter(torch.zeros(num_experts, num_experts, **f32))
         else:
             self.bonus_diag = nn.Parameter(torch.zeros(num_experts, **f32))
-        if bonus == "diag_lowrank":
+        if bonus in LOW_RANK_BONUSES:
             rank = self.config["bonus_rank"]
             # u starts at zero (so the bonus does too); v is random so u receives gradients from the first step
             self.bonus_u = nn.Parameter(torch.zeros(num_experts, rank, **f32))
@@ -216,7 +240,7 @@ class CacheAwareRouter(nn.Module):
                 self.w_residency.copy_(beta * torch.eye(self.num_experts, device=self.w_residency.device))
             else:
                 self.bonus_diag.fill_(beta)
-                if self.config["bonus"] == "diag_lowrank":
+                if self.config["bonus"] in LOW_RANK_BONUSES:
                     self.bonus_u.zero_()
 
     def set_feature_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
@@ -236,14 +260,19 @@ class CacheAwareRouter(nn.Module):
             return masks.to(device)
         return runtime.residency.residency(self._edgemoe_layer).to(device)
 
-    def bonus(self, residency: torch.Tensor) -> torch.Tensor:
-        """Per-expert bonus from the residency (`[E]` or `[T, E]` float) -> same shape."""
+    def bonus(self, residency: torch.Tensor, hidden_logits: torch.Tensor | None = None) -> torch.Tensor:
+        """Per-expert bonus from the residency (`[E]` or `[T, E]` float) -> same shape. The "stand_in" bonus also needs
+        the original router's logits `[T, E]` and is always per token."""
         kind = self.config["bonus"]
         if kind == "full":
             return F.linear(residency, self.w_residency)
         out = residency * self.bonus_diag
         if kind == "diag_lowrank":
             out = out + (residency @ self.bonus_v) @ self.bonus_u.T
+        elif kind == "stand_in":
+            if hidden_logits is None:
+                raise ValueError("The stand_in bonus needs the original router's logits")
+            out = out + stand_in_shift(hidden_logits, residency, self.bonus_u, self.bonus_v)
         return out
 
     def token_scale(self, hidden_states: torch.Tensor, hidden_logits: torch.Tensor) -> torch.Tensor:
@@ -305,7 +334,7 @@ class CacheAwareRouter(nn.Module):
             if residency is None:
                 residency = self._residency(hidden_states.shape[0], hidden_states.device)
             hidden_logits = self._hidden_logits(hidden_states, self.w_hidden)
-            residency_logits = self.bonus(residency.to(torch.float32))
+            residency_logits = self.bonus(residency.to(torch.float32), hidden_logits)
             if self.gate_type == "token_scaled":
                 scale = self.token_scale(hidden_states, hidden_logits)
             elif self.gate_type == "factored":

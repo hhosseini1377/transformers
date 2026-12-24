@@ -5,7 +5,7 @@ import json
 import pytest
 import torch
 
-from moe_offload.selector import TauSelector, keep_probs, load_selector, runs
+from moe_offload.selector import FixedTau, TauSelector, keep_probs, load_selector, runs
 from moe_offload.train.data import SequenceDataset
 from moe_offload.train.eviction import NEVER_STEPS, dense_probs
 from moe_offload.train.eviction_replay import LearnedReplay
@@ -15,7 +15,9 @@ from moe_offload.train.selector_joint import (
     SelectiveReplay,
     SelectorConfig,
     SelectorTrainer,
+    count_miss_terms,
     expected_miss_kept,
+    soft_topk,
 )
 from moe_offload.train.trainer import prepare_model
 from test_eviction import EXPERTS, LAYERS, full_traces
@@ -153,6 +155,61 @@ def test_expected_miss_kept_with_ones_is_expected_miss():
                                    expected_miss(record, masks, pos, top_m))
 
 
+def test_soft_topk_sums_to_k_and_matches_numerical_gradients():
+    logits = (torch.randn(6, 16) * 3).double()
+    m = soft_topk(logits, 4)
+    torch.testing.assert_close(m.sum(-1), torch.full((6,), 4.0), atol=1e-3, rtol=0)
+    hard = torch.zeros(6, 16).scatter(-1, logits.topk(4).indices, 1.0)
+    torch.testing.assert_close(soft_topk(logits, 4, temperature=1e-3), hard, atol=1e-2, rtol=0)
+    # raising one logit takes membership from the others: the gradient of the total is 0
+    x = logits.float().requires_grad_()
+    soft_topk(x, 4).sum().backward()
+    assert x.grad.abs().max() < 1e-3
+    # and the gradient of one membership agrees with finite differences (through the threshold)
+    x = logits.float().requires_grad_()
+    soft_topk(x, 4)[:, 0].sum().backward()
+    for j in (0, 5):
+        d = torch.zeros(6, 16)
+        d[:, j] = 0.05
+        numeric = (soft_topk(logits.float() + d, 4)[:, 0] - soft_topk(logits.float() - d, 4)[:, 0]) / 0.1
+        torch.testing.assert_close(x.grad[:, j], numeric, atol=2e-3, rtol=0)
+
+
+@pytest.mark.parametrize("top_m", [None, 6])
+def test_count_miss_terms_values_and_who_gets_gradients(top_m):
+    T, E = 5, 8
+    masks = torch.rand(2, T, E) > 0.5
+    pos = torch.tensor([False, True, True, True, True])
+    logits = [torch.randn(T, E, requires_grad=True) for _ in range(2)]
+    keep = {layer: torch.rand(T, E, requires_grad=True) for layer in range(2)}
+    record = {layer: {"logits": x, "indices": x.topk(K).indices} for layer, x in enumerate(logits)}
+
+    def hard(q):
+        return torch.stack([(~masks[i] * q[i]).gather(-1, record[i]["indices"])[pos].mean() for i in range(2)]).mean()
+
+    # near-zero temperature: the gate's soft count is the actual count, with q ("count") or without ("count_all")
+    ones = {i: torch.ones(T, E) for i in range(2)}
+    for pays, q in ((False, keep), (True, ones)):
+        gate, sel = count_miss_terms(record, masks, pos, keep, K, top_m, 1e-4, gate_pays_skipped=pays)
+        torch.testing.assert_close(gate, hard(q), atol=1e-2, rtol=0)
+        torch.testing.assert_close(sel, hard(keep))
+    gate, sel = count_miss_terms(record, masks, pos, keep, K, top_m)
+    grads = torch.autograd.grad(gate, [*logits, *keep.values()], retain_graph=True, allow_unused=True)
+    assert all(g.abs().sum() > 0 for g in grads[:2]) and grads[2:] == (None, None)
+    grads = torch.autograd.grad(sel, [*logits, *keep.values()], allow_unused=True)
+    assert grads[:2] == (None, None) and all(g.abs().sum() > 0 for g in grads[2:])
+
+
+def test_skip_loss_settings_and_old_configs(tmp_path):
+    old = SelectorConfig(**settings(tmp_path)).to_dict()
+    for name in ("skip_loss", "lam_skip", "skip_temperature"):
+        old.pop(name)
+    assert SelectorConfig(**old).skip_loss == "prob"  # a config.json from before these settings
+    for bad in (dict(skip_loss="x"), dict(lam_skip=0.1), dict(skip_loss="count", skip_temperature=0.0)):
+        with pytest.raises(ValueError):
+            SelectorConfig(**settings(tmp_path, **bad))
+
+
 # -- the trainer on the tiny model ----------------------------------------------------------------------------------
 
 
@@ -270,3 +327,64 @@ def test_training_switches_on_trains_and_round_trips(dataset, train_gate):
     assert (trainer.run_dir / "selector.pt").exists() and (trainer.run_dir / "scorer.pt").exists()
     lines = [json.loads(line) for line in open(trainer.run_dir / "metrics.jsonl")]
     assert lines[-1]["step"] == 4 and lines[-1]["selector_active"] == 1.0
+
+
+@pytest.mark.usefixtures("torch_kernels")
+@pytest.mark.parametrize("checkpointing", [False, True])
+@pytest.mark.parametrize("skip_loss", ["count", "count_all"])
+def test_count_losses_train_gate_and_selector(dataset, skip_loss, checkpointing):
+    trainer = make(dataset, dataset / "run", skip_loss=skip_loss, lam=0.5, lam_skip=2.0,
+                   gradient_checkpointing=checkpointing)
+    trainer.model.train()
+    trainer.selector_active = True
+    ids, prompt_len = trainer.train_data[0]
+    ids = ids.to(trainer.model.device)
+    masks, _ = trainer.compute_masks(ids, prompt_len, trainer._new_replay())
+    out = trainer.sequence_losses(ids, prompt_len, masks, backward=True)
+    assert out["loss"] == pytest.approx(out["kl"] + 0.5 * out["expected_miss"] + 2.0 * out["selector_miss"], abs=1e-5)
+    assert out["selector_miss"] > 0 and out["expected_miss"] > 0
+    gate_grads = [p.grad for g in trainer.runtime.gates for p in g.residency_parameters() if p.grad is not None]
+    assert any(g.abs().sum() > 0 for g in gate_grads)
+    assert any(p.grad.abs().sum() > 0 for p in trainer.selector.parameters())
+    stream = trainer.train_data.stream(0)
+    trainer.scorer_active = False
+    assert trainer.train_step(stream)["loss"] > 0
+    assert "val_selector_miss" in trainer.evaluate()
+
+
+@pytest.mark.parametrize("tau", [1, 2, K])
+def test_fixed_tau_is_a_selector_forced_to_tau(tau):
+    fixed = FixedTau(LAYERS, K, tau)
+    logits, resident = torch.randn(LAYERS, EXPERTS), torch.rand(LAYERS, EXPERTS) > 0.5
+    scores, index, cached = fixed.scores(logits, resident, torch.arange(LAYERS))
+    assert (TauSelector.choose(scores, sample=True, generator=torch.Generator().manual_seed(0)) == tau).all()
+    assert keep_probs(scores).tolist() == [[1.0] * tau + [0.0] * (K - tau)] * LAYERS
+    _, want_index, want_cached = TauSelector(LAYERS, K).scores(logits, resident, torch.arange(LAYERS))
+    assert torch.equal(index, want_index) and torch.equal(cached, want_cached)
+    out = run_both(full_traces(0, 2), fixed), run_both(full_traces(0, 2), force_tau(TauSelector(LAYERS, K), tau))
+    for (_, _, a), (_, _, b) in zip(*out):
+        assert torch.equal(a.masks, b.masks) and torch.equal(a.skipped, b.skipped) and (a.tau == tau).all()
+
+
+@pytest.mark.usefixtures("torch_kernels")
+@pytest.mark.parametrize("bonus", ["diag_lowrank", "stand_in"])
+@pytest.mark.parametrize("checkpointing", [False, True])
+def test_fixed_tau_training(dataset, bonus, checkpointing):
+    trainer = make(dataset, dataset / "run", fixed_tau=1, gate_bonus=bonus, mask_iterations=2,
+                   gradient_checkpointing=checkpointing)
+    before = [p.detach().clone() for g in trainer.runtime.gates for p in g.residency_parameters()]
+    stream = trainer.train_data.stream(0)
+    out = trainer.train_step(stream)  # skips from the first step, still under LRU
+    assert out["mean_tau"] == 1.0 and out["skip_rate"] > 0 and trainer.scorer_active
+    out = trainer.train_step(stream)
+    assert "scorer_loss" in out and out["counted_miss"] < out["requested_miss"]
+    after = [p.detach() for g in trainer.runtime.gates for p in g.residency_parameters()]
+    assert any(not torch.equal(a, b) for a, b in zip(before, after))
+    assert trainer.evaluate()["val_mean_tau"] == 1.0
+    trainer.save_checkpoint()
+    again = make(dataset, dataset / "again", fixed_tau=1, gate_bonus=bonus, mask_iterations=2)
+    again.load_checkpoint(trainer.run_dir / "checkpoints" / "latest.pt")
+    assert again.selector_active and again.step == trainer.step
+    assert load_selector(trainer.run_dir / "checkpoints" / "latest.pt").tau == 1
+    trainer.fit()
+    assert (trainer.run_dir / "scorer.pt").exists()
