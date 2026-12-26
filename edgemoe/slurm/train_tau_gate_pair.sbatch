@@ -2,6 +2,7 @@
 # Simultaneous training of the gate and the eviction scorer with a fixed tau (no selector): one run per lambda, two
 # sharing one A100 (one alone falls below the 50% utilisation the A100 policy requires). Submit from the repo root:
 #   CAP=32 TAU=3 BONUS=stand_in LAMS="0.1 0.5" ITER=2 STEPS=1000 sbatch edgemoe/slurm/train_tau_gate_pair.sbatch
+# TAU=0: a learned selector picks tau per token and layer (folder adaptive_...; it switches on at step 300).
 # Resubmitting with the same settings continues each run from its last checkpoint (raise STEPS to train longer).
 #SBATCH --nodes 1
 #SBATCH --partition=A100
@@ -17,12 +18,13 @@ CAP=${CAP:-32}; TAU=${TAU:-3}; BONUS=${BONUS:-stand_in}; LAMS=${LAMS:-"0.1 0.5"}
 export PYTHONPATH=edgemoe PYTORCH_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=$(( ${SLURM_CPUS_PER_TASK:-8} / 2 ))
 PY=.venv/bin/python
 ROOT=outputs/runs/deepseek_v2_lite_chat/tau_gate
+NAME=tau$TAU; [ "$TAU" = 0 ] && NAME=adaptive
 UTIL=outputs/gpu_util_${SLURM_JOB_ID}_tau_gate.csv
 nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv,noheader,nounits -l 30 > $UTIL &
 MONITOR=$!
 RUN_PIDS=()
 for LAM in $LAMS; do
-    OUT=$ROOT/tau${TAU}_${BONUS}_iter${ITER}_lam${LAM}_cap${CAP}
+    OUT=$ROOT/${NAME}_${BONUS}_iter${ITER}_lam${LAM}_cap${CAP}
     mkdir -p $OUT
     RUN=$(ls -d $OUT/*/checkpoints/latest.pt 2>/dev/null | tail -1)
     if [ -n "$RUN" ]; then

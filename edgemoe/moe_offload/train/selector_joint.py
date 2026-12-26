@@ -350,7 +350,8 @@ class SelectorTrainer(JointTrainer):
         if replayed is None or replayed.skipped is None:  # selector off: exactly joint training
             # with a frozen gate nothing trains before the selector switches on
             metrics = super().sequence_losses(input_ids, prompt_len, masks, backward and self.cfg.selector_train_gate)
-            metrics.update(requested_miss=metrics["counted_miss"], skip_rate=0.0, mean_tau=float(k))
+            metrics.update(requested_miss=metrics["counted_miss"], skip_rate=0.0, mean_tau=float(k),
+                           tau_token_std=0.0, tau_layer_std=0.0)
             return metrics
 
         num_tokens = input_ids.shape[1]
@@ -392,6 +393,7 @@ class SelectorTrainer(JointTrainer):
                 requested.append((~resident).float().mean().cpu())
                 ran_miss.append((~resident & ~skipped).float().mean().cpu())
                 skip.append(skipped.float().mean().cpu())
+        tau = replayed.tau.float()  # [L, A]
         metrics = {
             "loss": loss.item(),
             "kl": kl.item(),
@@ -399,7 +401,9 @@ class SelectorTrainer(JointTrainer):
             "counted_miss": torch.stack(ran_miss).mean().item(),  # misses of the experts that ran, per top-k slot
             "requested_miss": torch.stack(requested).mean().item(),  # before skipping
             "skip_rate": torch.stack(skip).mean().item(),  # share of top-k slots skipped
-            "mean_tau": replayed.tau.float().mean().item(),
+            "mean_tau": tau.mean().item(),
+            "tau_token_std": tau.std(1, unbiased=False).mean().item(),  # spread between tokens, within a layer
+            "tau_layer_std": tau.mean(1).std(unbiased=False).item(),  # spread between the layers' averages
         }
         if selector_miss is not None:
             metrics["selector_miss"] = selector_miss.item()

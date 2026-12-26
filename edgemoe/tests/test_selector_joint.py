@@ -367,6 +367,25 @@ def test_fixed_tau_is_a_selector_forced_to_tau(tau):
 
 
 @pytest.mark.usefixtures("torch_kernels")
+def test_selector_with_the_stand_in_gate(dataset):
+    # adaptive tau on top of the stand_in gate, with two routing rounds: both train, and the tau spreads are logged
+    trainer = make(dataset, dataset / "run", gate_bonus="stand_in", mask_iterations=2, gradient_checkpointing=True)
+    stream = trainer.train_data.stream(0)
+    out = trainer.train_step(stream)  # selector still off
+    assert out["tau_token_std"] == out["tau_layer_std"] == 0.0
+    params = {"gate": [p for g in trainer.runtime.gates for p in g.residency_parameters()],
+              "selector": list(trainer.selector.parameters())}
+    before = {name: [p.detach().clone() for p in group] for name, group in params.items()}
+    out = trainer.train_step(stream)
+    for name, group in params.items():
+        assert any(not torch.equal(p, b) for p, b in zip(group, before[name])), name
+    assert out["tau_token_std"] > 0  # sampled from a 50/50-ish P(tau)
+    force_tau(trainer.selector, 1)
+    val = trainer.evaluate()
+    assert val["val_mean_tau"] == 1.0 and val["val_tau_token_std"] == val["val_tau_layer_std"] == 0.0
+
+
+@pytest.mark.usefixtures("torch_kernels")
 @pytest.mark.parametrize("bonus", ["diag_lowrank", "stand_in"])
 @pytest.mark.parametrize("checkpointing", [False, True])
 def test_fixed_tau_training(dataset, bonus, checkpointing):
