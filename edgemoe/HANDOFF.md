@@ -12,7 +12,7 @@ still correct as history. Sections 5 to 7 are about Spartan.
 memory, or re-read this file at the start of each session. The current task is in section 0.
 The ablations in section 7 are suggestions, not an agreed plan: ask your user before starting one.
 
-## 0. Current status and next steps (2026-12-28)
+## 0. Current status and next steps (2026-12-29)
 
 **Goal:** a paper showing fewer cache misses than CECAR (NeurIPS 2026) at the same output quality, on DeepSeek-V2-Lite and
 Qwen3.6-35B-A3B, with a simple recipe: a new gate and the learned eviction trained together, the theta rule for skipping in
@@ -21,17 +21,15 @@ training and serving, one lambda (0.5), and theta swept at serving to trace the 
 **Done:** the full method on both models at cap 32; all ablations on DeepSeek cap 32; 400-step pilots of three simpler gates
 on both models (sections 10.3 and 10.4). The learned skip selector of section 8 was trained, then dropped for a fixed rule.
 
-**Running on FITCluster (2026-12-28, evening):** exact evaluations of the three Qwen pilots, theta 0.06 to 0.20. Results go to
-`outputs/runs/tau_gate_eval/exact_cap32_theta0.11_stand_in_{no_d,only_lost,only_gained}_s1_iter2_lam0.5_cap32.json`; copy `outputs/`
-after they finish, then compare with `compare_cap32.py`.
-
-**Open decision: which gate is final.** On DeepSeek, `z - lost` alone matches the full gate. On Qwen it does not so far: at step
-400 its loss is 4.6% above the full gate's, while `z + gained - lost` (no s, no d * r) is within 1.5%. That last one is close to the
-full gate on both models, so it is the leading candidate. Confirm with the exact evaluator on Qwen first.
+**Open decision: which gate is final.** On DeepSeek, `z - lost` alone matches the full gate. On Qwen it does not: of the three
+400-step pilots, `z + gained - lost` (no s, no d * r) is the best in the exact evaluator from KL 0.025 up, and both of its halves help
+(10.4). It is close to the full gate on DeepSeek too, so it is the leading candidate.
+At 1,000 steps on Qwen its approximate validation loss equals the full gate's (0.0587 against 0.0585, 10.4). The exact evaluation
+of that 1,000-step gate has not been run yet; all exact pilot numbers are from step 400.
 
 **Next steps. None after the first is approved yet: ask the user before starting one.**
-1. Read the exact evaluations of the three Qwen pilots (running, see above) and choose the gate.
-2. Train the chosen gate for the full 1,000 steps on both models, with a second seed.
+1. Evaluate the 1,000-step Qwen gate exactly, under a new `TAG` so the 400-step file is kept, and choose the gate (see above).
+2. Train the chosen gate for the full 1,000 steps on DeepSeek too, and a second seed on both models.
 3. Give CECAR the theta rule too, on DeepSeek cap 32. Ours uses theta and CECAR uses tau, so part of our lead may come from
    the rule. The code does not support it yet, and the trained CECAR scorer must be copied from Spartan or retrained (9.2).
 4. Plain-penalty gate: one learned number per layer in place of the learned pairs U, V. This tests whether learned
@@ -521,11 +519,46 @@ The gates sit at different KL, so their miss rates can't be compared directly; t
 with one term may also just learn more slowly. Don't decide on approximate validation alone: for one DeepSeek pilot it showed a KL of 0.040 where the exact evaluator
 gave 0.027.
 
+Exact evaluation, misses per token at the same KL (`compare_cap32.py`). The full gate trained 1,000 steps, the pilots 400:
+
+| gate | KL 0.02 | 0.03 | 0.04 | 0.05 | 0.06 |
+|---|---|---|---|---|---|
+| Full gate | 32.6 | 20.5 | 15.2 | 12.3 | 10.2 |
+| gained and lost | 32.7 | 22.1 | 16.9 | 13.7 | 11.8 |
+| only gained | 32.2 | 22.3 | 17.7 | 14.8 | 13.0 |
+| only lost | 35.8 | 23.6 | 17.6 | 14.5 | 12.5 |
+| previous simultaneous training + tau | 37.6 | 25.9 | 19.9 | 16.2 | 13.7 |
+| CECAR, our tuned hybrid | 38.7 | 30.2 | 24.4 | 21.1 | 18.0 |
+
+The gained and lost run was continued to 1,000 steps (same folder; `scorer_step400.pt` is the scorer of the 400-step gate). Approximate
+validation, loss / KL / miss rate:
+
+| step | Full gate | gained and lost |
+|---|---|---|
+| 600 | 0.0596 / 0.0272 / 10.7% | 0.0601 / 0.0262 / 11.1% |
+| 800 | 0.0581 / 0.0273 / 10.4% | 0.0594 / 0.0271 / 10.8% |
+| 1,000 | 0.0585 / 0.0289 / 10.2% | 0.0587 / 0.0278 / 10.6% |
+
 **10.5 Related work to cite or compare.** CECAR (2611.20119), Prefetch-Steered Routing (2610.34721) and CCAMoE (2611.28550) raise
 cached experts. BuddyMoE (2511.10054) swaps missing experts for similar cached ones from an offline table: the closest. Wu et
 al. (2609.04895) and MELINOE (2602.11192) fine-tune for reuse. None of those read penalises uncached experts by a learned
 replaceability. The user still wants to read Wu et al. in full.
 
-**10.6 Where the results are.** `outputs/runs/deepseek_v2_lite_chat/ablations/` (`compare.py`, `exact_*.json`),
+**10.6 Decode speed with CUDA graphs.** `moe_offload/decode_step.py` records the gate, the theta rule and the eviction of one token as
+one graph, and the expert math with the shared expert as a second; the copies run between them. Attention is not recorded: it
+would need a fixed-size KV cache. The graphs give the same tokens and loads as eager. ms per token on a Quadro RTX 6000, cap 32,
+gained and lost gate (400 steps), greedy decoding (`slurm/time_decode_step.sbatch`; results in `outputs/profiles/`):
+
+| | DeepSeek, theta 0.05 | Qwen, theta 0.11 |
+|---|---|---|
+| Original routers, LRU, eager | 192 (45.5 loads) | 289 (111.9 loads) |
+| Ours, eager, current expert kernel (`grouped_mm`) | 212 | 349 |
+| Ours, eager, `batched_mm` | 167 (13.4 loads) | 275 (35.1 loads) |
+| **Ours, graphs** | **79** | **115** |
+
+Only our method uses graphs here, so these are not a fair speedup over a baseline: give every method the same graphs first.
+`grouped_mm` cannot be recorded on GPUs before Hopper, where it falls back to a loop that waits for the CPU.
+
+**10.7 Where the results are.** `outputs/runs/deepseek_v2_lite_chat/ablations/` (`compare.py`, `exact_*.json`),
 `outputs/runs/deepseek_v2_lite_chat/tau_gate_eval/`, `outputs/runs/tau_gate_eval/` (Qwen, `compare_cap32.py`, plots),
 `outputs/runs/reports/baselines_and_knobs.md` (all baselines).
