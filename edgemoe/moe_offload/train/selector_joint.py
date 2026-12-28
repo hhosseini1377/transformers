@@ -26,8 +26,13 @@ that the loss and every decision are exactly those of joint training.
 
 `fixed_tau` > 0 trains without a learned selector: that τ skips from the first step on (in the cache replay, the model's
 output, the eviction labels and the miss term, which then counts only what is loaded: uncached experts in the top τ).
+`fixed_theta` > 0 is the same with a weight threshold instead of a rank: an uncached top-k expert is loaded (and counted
+in the miss term) only if its mixing weight is at least that θ, or if it is the top-ranked one.
 
 `selector_train_gate=false` freezes the gate at the original router (experiment A: original gate + scorer + selector).
+With `init_checkpoint` the frozen gate is that trained one; with a fixed tau or theta too, only the scorer trains, on the
+frozen gate's routing: the second stage of sequential training (the first: a gate trained under LRU, by a
+`joint_warmup_steps` beyond the last step). The scorer's schedule is the one of simultaneous training.
 
 Approximation, as for the gate's masks: the routing pass (a) does not apply the skips (they are only known after the
 replay), so the hidden states the replay's decisions were taken on differ slightly from the training pass. With
@@ -42,7 +47,7 @@ import torch
 import torch.nn.functional as F
 
 from ..config import _load
-from ..selector import FixedTau, TauSelector, keep_probs, runs, save_selector
+from ..selector import FixedTau, FixedTheta, TauSelector, keep_probs, runs, save_selector
 from .eviction import NEVER_STEPS, _collect, concat
 from .eviction_replay import LearnedReplay, router_probs
 from .joint import JointConfig, JointTrainer
@@ -61,6 +66,7 @@ class SelectorConfig(JointConfig):
     selector_init_keep: float = 0.95  # P(τ = k) when it switches on
     selector_train_gate: bool = True  # false: the gate stays the original router (only scorer and selector train)
     fixed_tau: int = 0  # > 0: no learned selector, this τ for every token and layer from step 0
+    fixed_theta: float = 0.0  # > 0: no learned selector, uncached experts load only with at least this mixing weight
     skip_loss: str = "prob"  # miss term with the selector on: "prob", "count" or "count_all" (see the module docstring)
     lam_skip: float = -1.0  # count losses: weight of the selector's part; negative: same as lam
     skip_temperature: float = 1.0  # count losses: softness, in logits, of the gate's top-k membership
@@ -73,8 +79,14 @@ class SelectorConfig(JointConfig):
             raise ValueError("selector_init_keep must be in (0, 1)")
         if self.fixed_tau < 0:
             raise ValueError("fixed_tau must be >= 0 (0: a learned selector)")
-        if self.fixed_tau and not self.selector_train_gate:
+        if self.fixed_tau and not self.selector_train_gate and not self.init_checkpoint:
             raise ValueError("fixed_tau with a frozen gate leaves nothing to train")
+        if not 0 <= self.fixed_theta < 1:
+            raise ValueError("fixed_theta must be in [0, 1) (0: off)")
+        if self.fixed_theta and self.fixed_tau:
+            raise ValueError("Give either fixed_tau or fixed_theta")
+        if self.fixed_theta and not self.selector_train_gate and not self.init_checkpoint:
+            raise ValueError("fixed_theta with a frozen gate leaves nothing to train")
         if self.skip_loss not in ("prob", "count", "count_all"):
             raise ValueError("skip_loss must be 'prob', 'count' or 'count_all'")
         if self.skip_loss == "prob" and self.lam_skip >= 0:
@@ -262,10 +274,12 @@ class SelectorTrainer(JointTrainer):
         num_layers, top_k = runtime.residency.num_layers, runtime.gates[0].top_k
         if cfg.fixed_tau:
             self.selector = FixedTau(num_layers, top_k, cfg.fixed_tau)
+        elif cfg.fixed_theta:
+            self.selector = FixedTheta(num_layers, top_k, cfg.fixed_theta, runtime.gates[0].renormalize)
         else:
             self.selector = TauSelector(num_layers, top_k, hidden=cfg.selector_hidden,
                                         layer_dim=cfg.selector_layer_dim, init_keep=cfg.selector_init_keep)
-        self.selector_active = cfg.fixed_tau > 0
+        self.selector_active = cfg.fixed_tau > 0 or cfg.fixed_theta > 0
         self._skip: dict | None = None  # set during the passes that apply the replay's skips (read by the hook)
         self._replayed = None  # the last replay result (compute_masks -> sequence_losses)
         super().__init__(model, runtime, cfg, train_data, val_data, run_dir)
@@ -276,12 +290,13 @@ class SelectorTrainer(JointTrainer):
                 p.requires_grad_(False)
             gate_params = []
         groups = []
-        if not cfg.fixed_tau:
+        if not cfg.fixed_tau and not cfg.fixed_theta:
             groups.append({"params": list(self.selector.parameters()), "lr": cfg.selector_lr, "weight_decay": 0.0})
         if gate_params:
             groups.insert(0, {"params": gate_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay})
         self.params = gate_params + list(self.selector.parameters())
-        self.optimizer = torch.optim.AdamW(groups)
+        self.scorer_only = not groups  # frozen gate, fixed tau or theta
+        self.optimizer = torch.optim.AdamW(groups or [torch.nn.Parameter(torch.zeros(()))])  # it never gets a gradient
         self.hooks = [g.register_forward_hook(self._gate_hook) for g in runtime.gates]
 
     def _new_replay(self) -> SelectiveReplay:
@@ -310,7 +325,8 @@ class SelectorTrainer(JointTrainer):
             sel_scores, index, cached = self.selector.scores(logits.to(sel_device), st["masks"][layer].to(sel_device),
                                                              layer)
             q = keep_probs(sel_scores)  # [T, k], ranks in order
-            q_full = q[:, -1:].expand(-1, logits.shape[-1]).contiguous().scatter(-1, index, q)  # [T, E]
+            outside = q[:, -1:] * getattr(self.selector, "outside_keep", 1.0)  # q of the experts outside the top-k
+            q_full = outside.expand(-1, logits.shape[-1]).contiguous().scatter(-1, index, q)  # [T, E]
             st["q"][layer] = q_full
             if torch.is_grad_enabled():
                 straight = torch.where(cached | ~st["answer"][:, None].to(sel_device), 0.0, q - q.detach())
@@ -347,6 +363,8 @@ class SelectorTrainer(JointTrainer):
     def sequence_losses(self, input_ids, prompt_len, masks, backward: bool) -> dict:
         replayed = self._replayed
         k = self.top_k
+        if self.scorer_only and backward:  # the replay is all the scorer trains on: no loss to compute
+            return {"mean_tau": replayed.tau.float().mean().item()}
         if replayed is None or replayed.skipped is None:  # selector off: exactly joint training
             # with a frozen gate nothing trains before the selector switches on
             metrics = super().sequence_losses(input_ids, prompt_len, masks, backward and self.cfg.selector_train_gate)

@@ -175,7 +175,7 @@ class TrainConfig:
     # the router's k/k+1 gap) or "factored" (configurable bonus and per-token strength from cache-aware features)
     gate_type: str = "linear"
     # factored gate only (see CacheAwareRouter)
-    gate_bonus: str = "diag_lowrank"  # full | diag | diag_lowrank | stand_in
+    gate_bonus: str = "diag_lowrank"  # full | diag | diag_lowrank | stand_in (or an ablation of it, see gate.py)
     gate_bonus_rank: int = 8
     gate_features: list = field(
         default_factory=lambda: ["margin_to_cached", "weakest_weight", "misses_in_topk", "topm_entropy"]

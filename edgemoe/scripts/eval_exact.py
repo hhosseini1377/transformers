@@ -29,7 +29,7 @@ def main(argv=None):
     parser.add_argument("--methods", required=True, help="JSON file: a list of methods")
     parser.add_argument("--sequences", type=int, default=64)
     parser.add_argument("--split", default="val")
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--device", default="cuda:0", help="or auto: spread the model over all visible GPUs")
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
 

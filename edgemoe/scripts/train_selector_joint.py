@@ -6,6 +6,7 @@
     # no selector: gate + scorer trained with a fixed tau (gate_bonus=stand_in: the candidate-aware gate)
     python -u edgemoe/scripts/train_selector_joint.py --config deepseek_train_gate \
         --set gate_type=factored gate_bonus=stand_in miss_loss=top_m lam=0.1 capacity=32 fixed_tau=3
+    # the same with a weight threshold instead of a rank: fixed_theta=0.05 in place of fixed_tau=3
     # experiment A: original gate (frozen) + scorer + selector
     python -u edgemoe/scripts/train_selector_joint.py --config deepseek_train_gate \
         --set gate_type=factored miss_loss=top_m lam=0.5 capacity=32 selector_train_gate=false
@@ -30,7 +31,7 @@ from moe_offload.config import runs_dir
 from moe_offload.run import git_state
 from moe_offload.train.data import SequenceDataset
 from moe_offload.train.selector_joint import SelectorConfig, SelectorTrainer, load_selector_config
-from moe_offload.train.trainer import load_base_model, prepare_model
+from moe_offload.train.trainer import load_base_model, load_gate_checkpoint, prepare_model
 
 
 def main(argv=None):
@@ -51,6 +52,8 @@ def main(argv=None):
         name = f"sel_{which}_lam{cfg.lam}_{capacity_name(cfg.capacity)}"
         if cfg.fixed_tau:
             name = f"tau{cfg.fixed_tau}_{cfg.gate_bonus}_lam{cfg.lam}_{capacity_name(cfg.capacity)}"
+        if cfg.fixed_theta:
+            name = f"theta{cfg.fixed_theta}_{cfg.gate_bonus}_lam{cfg.lam}_{capacity_name(cfg.capacity)}"
         run_dir = Path(cfg.output_dir) / f"{datetime.now():%Y%m%d-%H%M%S}_{name}"
         run_dir.mkdir(parents=True)
         with open(run_dir / "config.json", "w") as f:
@@ -70,6 +73,9 @@ def main(argv=None):
         trainer.load_checkpoint(latest)
         print(f"resumed at step {trainer.step} (scorer {'active' if trainer.scorer_active else 'warming up'}, "
               f"selector {'on' if trainer.selector_active else 'off'})", flush=True)
+    elif cfg.init_checkpoint:  # trained gates, with their own feature statistics
+        load_gate_checkpoint(runtime, cfg.init_checkpoint)
+        print(f"gates from {cfg.init_checkpoint}", flush=True)
     else:
         stats = trainer.calibrate_features()
         if stats is not None:

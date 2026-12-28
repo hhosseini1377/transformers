@@ -2,6 +2,7 @@
 # Short check before adaptive-tau training: 4 steps of the real model with the scorer and the selector switched on after
 # steps 1 and 2, then a save and a 2-sequence validation. Fails unless all of it works. Submit from the repo root:
 #   CAP=32 BONUS=stand_in sbatch edgemoe/slurm/check_adaptive_tau.sbatch
+# THETA=0.05 checks training with that weight threshold instead of the learned selector.
 #SBATCH --nodes 1
 #SBATCH --partition=A100
 #SBATCH --qos=gpua100
@@ -13,12 +14,12 @@
 
 set -e
 cd /home/adeltoosi/transformers
-CAP=${CAP:-32}; BONUS=${BONUS:-stand_in}
+CAP=${CAP:-32}; BONUS=${BONUS:-stand_in}; SKIP="fixed_tau=0"; [ -z "$THETA" ] || SKIP="fixed_theta=$THETA"
 export PYTHONPATH=edgemoe PYTORCH_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4
 OUT=$PWD/outputs/runs/deepseek_v2_lite_chat/adaptive_check/$SLURM_JOB_ID
 mkdir -p $OUT
 .venv/bin/python -u edgemoe/scripts/train_selector_joint.py --config deepseek_train_gate --set gate_type=factored \
-    gate_bonus=$BONUS miss_loss=top_m lam=0.5 capacity=$CAP fixed_tau=0 mask_iterations=2 steps=4 eval_every=4 save_every=4 \
+    gate_bonus=$BONUS miss_loss=top_m lam=0.5 capacity=$CAP $SKIP mask_iterations=2 steps=4 eval_every=4 save_every=4 \
     log_every=1 eval_sequences=2 joint_warmup_steps=1 selector_start=2 feature_calibration_sequences=4 output_dir=$OUT
 .venv/bin/python - $OUT <<'PYEOF'
 import glob, json, math, sys

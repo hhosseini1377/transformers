@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from moe_offload.cache.residency import ExpertResidency
-from moe_offload.gate import CacheAwareRouter
+from moe_offload.gate import NO_DIAG_BONUSES, CacheAwareRouter
 from moe_offload.patch import attach, attach_gate, load_offloaded
 
 
@@ -205,7 +205,8 @@ def factored_gate(resident_experts, **options):
 ALL_DEFAULT_FEATURES = ["margin_to_cached", "weakest_weight", "misses_in_topk", "topm_entropy"]
 
 
-@pytest.mark.parametrize("bonus", ["full", "diag", "diag_lowrank", "stand_in"])
+@pytest.mark.parametrize("bonus", ["full", "diag", "diag_lowrank", "stand_in", "stand_in_no_d", "stand_in_no_gained",
+                                   "stand_in_no_lost", "stand_in_only_gained", "stand_in_only_lost"])
 @pytest.mark.parametrize("features", [[], ["gap"], ALL_DEFAULT_FEATURES])
 def test_factored_starts_as_the_original_router(bonus, features):
     router = base_router()
@@ -257,6 +258,34 @@ def test_stand_in_moves_score_from_missing_to_cached_candidates(monkeypatch):
     torch.testing.assert_close(got.sum(-1), torch.zeros(5), atol=1e-5, rtol=0)
     with pytest.raises(ValueError, match="logits"):
         gate.bonus(r)
+
+
+def test_stand_in_ablations_leave_out_one_part():
+    logits = torch.randn(5, NUM_EXPERTS)
+    r = (torch.rand(5, NUM_EXPERTS) > 0.5).float()
+    gates = {b: factored_gate([0], bonus=b, bonus_rank=3, scale_features=[])
+             for b in ("stand_in", *NO_DIAG_BONUSES, "stand_in_no_gained", "stand_in_no_lost")}
+    full = gates["stand_in"]
+    with torch.no_grad():
+        full.bonus_diag.normal_()
+        full.bonus_u.normal_()
+        full.bonus_v.normal_()
+        for name, gate in gates.items():
+            gate.bonus_u.copy_(full.bonus_u)
+            gate.bonus_v.copy_(full.bonus_v)
+            if name not in NO_DIAG_BONUSES:
+                gate.bonus_diag.copy_(full.bonus_diag)
+    own = r * full.bonus_diag
+    shift = full.bonus(r, logits) - own  # cached experts gain, uncached ones lose
+    assert (shift > 0).any() and (shift < 0).any()
+    torch.testing.assert_close(gates["stand_in_no_d"].bonus(r, logits), shift)
+    torch.testing.assert_close(gates["stand_in_no_gained"].bonus(r, logits), own + shift.clamp(max=0))
+    torch.testing.assert_close(gates["stand_in_no_lost"].bonus(r, logits), own + shift.clamp(min=0))
+    torch.testing.assert_close(gates["stand_in_only_gained"].bonus(r, logits), shift.clamp(min=0))
+    torch.testing.assert_close(gates["stand_in_only_lost"].bonus(r, logits), shift.clamp(max=0))
+    for name in NO_DIAG_BONUSES:
+        names = [n for n, _ in gates[name].named_parameters()]
+        assert "bonus_diag" not in names and "bonus_u" in names  # d is fixed at 0, not trained
 
 
 def test_stand_in_trains_from_its_zero_start():

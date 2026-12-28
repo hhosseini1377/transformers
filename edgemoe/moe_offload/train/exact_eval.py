@@ -25,6 +25,8 @@ routed by the original router and does not touch them. `generate` lets every met
 Options of the first three kinds, not used in training (defaults: the method as trained):
     tau             CECAR's pruning rule on this method's routing: while decoding, selected experts ranked beyond `tau`
                     are dropped, not replaced, unless they are cached
+    theta           instead of `tau`: an uncached expert is loaded only if its mixing weight (a share of the top-k for
+                    models that renormalize them) is at least theta; the top-ranked expert always runs
     original_prompt the prompt is routed by the original router (as CECAR does), the bonus applies while decoding only
     original_weights the bonus only selects the experts; their mixing weights come from the original logits (as CECAR)
     selector        a trained τ selector (selector.pt or a selector_joint checkpoint): `tau` chosen per token and layer
@@ -35,7 +37,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..gate import LOW_RANK_BONUSES, CacheAwareRouter, router_routing, stand_in_shift
+from ..gate import LOW_RANK_BONUSES, STAND_IN_BONUSES, CacheAwareRouter, router_routing, stand_in_shift
 from ..selector import load_selector, runs as selector_runs, selector_inputs
 from .cecar import CecarCaches, LruScores, cecar_select, load_cecar
 from .eviction_replay import LearnedReplay, router_probs
@@ -66,9 +68,9 @@ class _Gates:
                 raise ValueError("All gates evaluated together need the same structure")
             if s.get("w_hidden") is not None:
                 raise NotImplementedError("Gates with trained hidden weights are not supported")
-        if config["gate_type"] != "factored" or config.get("bonus", "diag_lowrank") not in LOW_RANK_BONUSES \
+        if config["gate_type"] != "factored" or config.get("bonus", "diag_lowrank") not in ("diag", *LOW_RANK_BONUSES) \
                 or config.get("scale_hidden"):
-            raise NotImplementedError(f"Only factored diag_lowrank or stand_in gates without scale_hidden, got {config}")
+            raise NotImplementedError(f"Only factored diag, diag_lowrank or stand_in gates without scale_hidden, got {config}")
         with torch.device("meta"):  # only its feature code is used
             self.proto = CacheAwareRouter(hidden_dim, num_experts, top_k, **config)
         rank = self.proto.config["bonus_rank"]
@@ -77,7 +79,8 @@ class _Gates:
                  "bonus_v": torch.zeros(num_experts, rank), "scale_weights": torch.zeros(num_features),
                  "scale_bias": torch.zeros(()), "feature_mean": torch.zeros(num_features),
                  "feature_std": torch.ones(num_features)}
-        rows = [s if isinstance(s, dict) else {**zeros, "bonus_diag": torch.full((num_experts,), float(s))}
+        # gates without a low-rank part (diag) or without scale features lack those tensors: zeros, unused
+        rows = [{**zeros, **s} if isinstance(s, dict) else {**zeros, "bonus_diag": torch.full((num_experts,), float(s))}
                 for s in states]
         self.p = {name: torch.stack([r[name].float().cpu() for r in rows]).to(device) for name in zeros}
         self.fixed = torch.tensor([not isinstance(s, dict) for s in states], device=device)
@@ -87,8 +90,10 @@ class _Gates:
         """`hidden_logits [m, T, E]`, `resident [m, E]` -> the gated logits."""
         p = self.p
         r = resident.float()
-        if self.proto.config["bonus"] == "stand_in":
-            bonus = (r * p["bonus_diag"])[:, None] + stand_in_shift(hidden_logits, r[:, None], p["bonus_u"], p["bonus_v"])
+        kind = self.proto.config["bonus"]
+        if kind in STAND_IN_BONUSES:
+            bonus = (r * p["bonus_diag"])[:, None] + stand_in_shift(hidden_logits, r[:, None], p["bonus_u"], p["bonus_v"],
+                                                                    *STAND_IN_BONUSES[kind])
         else:
             bonus = (r * p["bonus_diag"] + torch.einsum("me,mef,mgf->mg", r, p["bonus_v"], p["bonus_u"]))[:, None]
         scale = torch.ones(*hidden_logits.shape[:2], 1, device=r.device)
@@ -119,7 +124,7 @@ class _Router(nn.Module):
             z = F.linear(h.float(), self.weight.float())
         else:
             z = F.linear(h, self.weight)
-        z = z.view(rows, -1, z.shape[-1])  # [1 + M, T, E]
+        z = z.view(rows, -1, z.shape[-1]).to(ev.device)  # [1 + M, T, E], with the caches (the block may be elsewhere)
         used = z  # the logits that weight the experts
         if self.gates is not None:
             g = ev.gate_rows
@@ -134,7 +139,11 @@ class _Router(nn.Module):
             probs[g] = torch.where(ev.original_weights[:, None, None], F.softmax(z[g], dtype=torch.float, dim=-1), probs[g])
             if ev.decoding:
                 cached = ev.resident[g - 1, self.layer][:, None].expand(z[g].shape).gather(-1, index[g])
-                runs[g] = (torch.arange(self.top_k, device=z.device) < ev.gate_tau[:, None, None]) | cached
+                share = probs[g].gather(-1, index[g])
+                if self.routing["renormalize"]:
+                    share = share / share.sum(-1, keepdim=True)
+                rank = torch.arange(self.top_k, device=z.device)
+                runs[g] = (rank < ev.gate_tau[:, None, None]) | (share >= ev.theta[:, None, None]) | cached
                 for row, selector in ev.selectors:  # learned τ instead of the fixed one
                     values = F.softmax(used[row].float(), dim=-1).gather(-1, index[row])
                     cached_row = ev.resident[row - 1, self.layer][None].expand(used.shape[1], -1).gather(-1, index[row])
@@ -151,11 +160,11 @@ class _Router(nn.Module):
         ev.chosen[self.layer] = torch.where(runs, index, z.shape[-1])[1:]  # E: selected but not run
         if len(ev.scored_rows):
             ev.logits[self.layer] = used[ev.scored_rows]
-        return used.flatten(0, 1), weights.flatten(0, 1), index.flatten(0, 1)
+        return tuple(x.flatten(0, 1).to(h.device) for x in (used, weights, index))
 
 
 class ExactEvaluator:
-    """Evaluates `methods` (see the module docstring) on `model` (an unpatched model on one GPU) at one capacity."""
+    """Evaluates `methods` (see the module docstring) on `model` (an unpatched model on one or more GPUs) at one capacity."""
 
     def __init__(self, model, methods: list[dict], capacity: int, rules: str = "carry"):
         if rules not in ("carry", "authors"):
@@ -176,9 +185,7 @@ class ExactEvaluator:
         self.num_layers = len(routers)
         self.num_experts, hidden_dim = routers[0].weight.shape
         self.top_k = routers[0].top_k
-        self.device = device = routers[0].weight.device
-        if any(r.weight.device != device for r in routers):
-            raise ValueError("The model must be on one device")
+        self.device = device = routers[0].weight.device  # of the caches; the model may span several GPUs
 
         states = []  # per plain/gate method: a fixed bonus per layer, or the gates' states
         gate_rows, cecar_rows, lru, self.learned = [], [], [], []
@@ -188,7 +195,11 @@ class ExactEvaluator:
         if any("tau" in m and m.get("selector") for m in plain):
             raise ValueError("Give a method either tau or a selector, not both")
         self.selectors = []  # (row, TauSelector) of the methods with a learned τ
-        self.gate_tau = torch.tensor([int(m.get("tau", self.top_k)) for m in plain], device=device)
+        if any("theta" in m and ("tau" in m or m.get("selector")) for m in plain):
+            raise ValueError("Give a method either theta, tau or a selector")
+        # rank < tau or weight >= theta: with a theta only the top rank is unconditional, without one theta never applies
+        self.gate_tau = torch.tensor([1 if "theta" in m else int(m.get("tau", self.top_k)) for m in plain], device=device)
+        self.theta = torch.tensor([float(m.get("theta", float("inf"))) for m in plain], device=device)
         self.original_prompt = torch.tensor([bool(m.get("original_prompt")) for m in plain], device=device)
         self.original_weights = torch.tensor([bool(m.get("original_weights")) for m in plain], device=device)
         for row, m in enumerate(methods, start=1):

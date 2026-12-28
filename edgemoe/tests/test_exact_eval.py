@@ -6,7 +6,7 @@ import pytest
 import torch
 from test_models import tiny_deepseek
 
-from moe_offload.gate import CacheAwareRouter
+from moe_offload.gate import NO_DIAG_BONUSES, CacheAwareRouter
 from moe_offload.patch import attach, attach_gate
 from moe_offload.train.cecar import CecarScorer, save_cecar
 from moe_offload.train.eviction import EvictionScorer, save_scorer
@@ -49,19 +49,22 @@ def tiny_qwen():
     return model
 
 
-def gated(model, seed, strength, bonus="diag_lowrank"):
+def gated(model, seed, strength, bonus="diag_lowrank", **options):
     """`model` with random factored gates and a live simulated LRU cache."""
     runtime = attach(model, capacity=CAPACITY, mode="simulated", policy="lru")
-    attach_gate(model, runtime, gate_type="factored", bonus=bonus)
+    attach_gate(model, runtime, gate_type="factored", bonus=bonus, **options)
     torch.manual_seed(seed)
     with torch.no_grad():
         for gate in runtime.gates:
-            gate.bonus_diag.normal_(strength, 0.5)
-            gate.bonus_u.normal_(0, 1.0 if bonus == "stand_in" else 0.3)
-            gate.bonus_v.normal_(0, 1.0 if bonus == "stand_in" else 0.3)
-            gate.scale_weights.normal_(0, 0.5)
-            gate.feature_mean.normal_()
-            gate.feature_std.uniform_(0.5, 2)
+            if bonus not in NO_DIAG_BONUSES:
+                gate.bonus_diag.normal_(strength, 0.5)
+            if bonus != "diag":
+                gate.bonus_u.normal_(0, 1.0 if bonus.startswith("stand_in") else 0.3)
+                gate.bonus_v.normal_(0, 1.0 if bonus.startswith("stand_in") else 0.3)
+            if gate.has_scale:
+                gate.scale_weights.normal_(0, 0.5)
+                gate.feature_mean.normal_()
+                gate.feature_std.uniform_(0.5, 2)
     return runtime
 
 
@@ -110,6 +113,21 @@ def test_gates_match_the_live_cache(build, bonus, tmp_path):
         assert results[name]["experts_per_layer"] == pytest.approx(2)
     # the model is restored
     assert not any(isinstance(m, CacheAwareRouter) or type(m).__name__ == "_Router" for m in plain.modules())
+
+
+@pytest.mark.parametrize("bonus, options", [("diag", {}), ("stand_in_no_d", {}), ("stand_in_no_gained", {}),
+                                            ("stand_in_no_lost", {}), ("stand_in", {"scale_features": []}),
+                                            *[(b, {"scale_features": []}) for b in NO_DIAG_BONUSES]])
+def test_ablated_gates_match_the_live_cache(bonus, options, tmp_path):
+    plain, data = loud(tiny_deepseek()), sequences()
+    model = copy.deepcopy(plain)
+    runtime = gated(model, 0, 1.0, bonus, **options)
+    torch.save({"gates": gate_state(runtime)}, tmp_path / "g.pt")
+    kls, rates = live_reference(model, runtime, plain, data)
+    method = {"name": "g", "kind": "gate", "checkpoint": str(tmp_path / "g.pt")}
+    (r,) = ExactEvaluator(plain, [method], CAPACITY).run(data, 3)
+    assert r["kl_per_sequence"] == pytest.approx(kls, rel=1e-3, abs=1e-6) and r["val_kl"] > 1e-4
+    assert r["val_counted_miss"] == pytest.approx(sum(rates) / 3, abs=1e-6)
 
 
 def test_learned_eviction_matches_its_replay(tmp_path):
@@ -164,6 +182,46 @@ def test_pruning_matches_cecars_rule(tmp_path):
         assert r["ours"][key] == pytest.approx(r["theirs"][key], rel=1e-4, abs=1e-7)
     assert r["ours"]["experts_per_layer"] < 2 == r["full"]["experts_per_layer"]
     assert r["ours"]["val_kl"] > 1e-4 and r["full"]["val_kl"] == pytest.approx(0, abs=1e-6)
+
+
+@pytest.mark.parametrize("build", [tiny_deepseek, tiny_qwen])
+def test_theta_loads_by_weight(build, tmp_path):
+    """The limits of the weight rule are tau = 1 and no skipping; in between, exactly the uncached experts whose mixing
+    weight is below theta are dropped (checked on every decision against the router's own output)."""
+    plain, data = loud(build()), sequences()
+    torch.save({"gates": gate_state(gated(copy.deepcopy(plain), 0, 1.0, "stand_in"))}, tmp_path / "g.pt")
+    gate = {"kind": "gate", "checkpoint": str(tmp_path / "g.pt")}
+    theta = 0.2 if build is tiny_deepseek else 0.35
+    methods = [{**gate, "name": "all", "theta": 0.0}, {**gate, "name": "full"}, {**gate, "name": "none", "theta": 1.1},
+               {**gate, "name": "tau1", "tau": 1}, {**gate, "name": "mid", "theta": theta}]
+    ev = ExactEvaluator(plain, methods, CAPACITY)
+    seen = {"load": 0, "skip": 0}
+
+    def check(router, args, output):
+        if not ev.decoding:
+            return
+        logits, _, index = (x.view(ev.num_rows, -1, x.shape[-1])[5] for x in output)  # the row of "mid"
+        share = logits.float().softmax(-1).gather(-1, index)
+        if router.routing["renormalize"]:
+            share = share / share.sum(-1, keepdim=True)
+        ran = ev.chosen[router.layer][4] < logits.shape[-1]
+        cached = ev.resident[4, router.layer][index]
+        for rank in range(router.top_k):
+            for t in range(index.shape[0]):
+                assert bool(ran[t, rank]) == (rank == 0 or bool(cached[t, rank]) or bool(share[t, rank] >= theta))
+                if rank and not cached[t, rank]:
+                    seen["load" if ran[t, rank] else "skip"] += 1
+
+    for router in ev.patched:
+        router.register_forward_hook(check)
+    r = {x["name"]: x for x in ev.run(data, 3)}
+    assert seen["load"] > 0 and seen["skip"] > 0
+    for a, b in (("all", "full"), ("none", "tau1")):
+        for key in ("val_kl", "misses_per_token", "experts_per_layer"):
+            assert r[a][key] == pytest.approx(r[b][key], rel=1e-5, abs=1e-7)
+    assert r["none"]["experts_per_layer"] < r["mid"]["experts_per_layer"] < r["all"]["experts_per_layer"]
+    with pytest.raises(ValueError):
+        ExactEvaluator(plain, [{**gate, "name": "x", "tau": 1, "theta": 0.1}], CAPACITY)
 
 
 def test_original_prompt_and_weights(tmp_path):

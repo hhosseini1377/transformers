@@ -11,8 +11,13 @@ from torch import nn
 
 
 GATE_TYPES = ("linear", "token_scaled", "factored")
-BONUS_TYPES = ("full", "diag", "diag_lowrank", "stand_in")
-LOW_RANK_BONUSES = ("diag_lowrank", "stand_in")  # the types with bonus_u and bonus_v
+# the "stand_in" bonus and its ablations, each without one part: -> (gained, lost), the halves of `stand_in_shift` it has
+STAND_IN_BONUSES = {"stand_in": (True, True), "stand_in_no_d": (True, True), "stand_in_no_gained": (False, True),
+                    "stand_in_no_lost": (True, False), "stand_in_only_gained": (True, False),
+                    "stand_in_only_lost": (False, True)}
+NO_DIAG_BONUSES = ("stand_in_no_d", "stand_in_only_gained", "stand_in_only_lost")  # no bonus_diag: it stays 0
+BONUS_TYPES = ("full", "diag", "diag_lowrank", *STAND_IN_BONUSES)
+LOW_RANK_BONUSES = ("diag_lowrank", *STAND_IN_BONUSES)  # the types with bonus_u and bonus_v
 # per-token features the factored gate can scale its cache bonus with (all computed from the original router's
 # logits and the residency, detached)
 FEATURES = ("margin_to_cached", "weakest_weight", "misses_in_topk", "topm_entropy", "gap")
@@ -24,13 +29,15 @@ MARGIN_CAP = 20.0  # `margin_to_cached` when no cached expert lies outside the t
 SOFTPLUS_INV_ONE = math.log(math.e - 1)
 
 
-def stand_in_shift(hidden_logits: torch.Tensor, resident: torch.Tensor, u: torch.Tensor, v: torch.Tensor):
+def stand_in_shift(hidden_logits: torch.Tensor, resident: torch.Tensor, u: torch.Tensor, v: torch.Tensor,
+                   gained: bool = True, lost: bool = True):
     """Moves score from the experts a token wants but that are not cached to cached candidates that can replace them.
 
     Among the token's `CANDIDATE_TOP_M` best experts by the original router's logits, each uncached expert i gives
     `want_i * S[j, i]` to every cached one j: i loses what the j gain, so the shift sums to 0. `want_i = p_i / p_top1` is
     how much the token wants i before any cache bonus (detached), `S = max(u @ v.T, 0)` how well j stands in for i.
-    Experts outside the candidates neither give nor receive.
+    Experts outside the candidates neither give nor receive. For ablations, `gained=False` leaves out what the cached
+    experts gain and `lost=False` what the uncached ones lose (the shift then no longer sums to 0).
 
     `hidden_logits [..., T, E]`, `resident` float broadcastable to it, `u`, `v` `[..., E, rank]` -> `[..., T, E]`.
     """
@@ -41,6 +48,10 @@ def stand_in_shift(hidden_logits: torch.Tensor, resident: torch.Tensor, u: torch
     missing = want * (1.0 - resident)
     cached = zeros.scatter(-1, index, 1.0) * resident
     s = (u @ v.transpose(-1, -2)).clamp(min=0.0)  # at u = 0 clamp still passes gradients, so training can start
+    if not lost:
+        return cached * (missing @ s.transpose(-1, -2))
+    if not gained:
+        return -missing * (cached @ s)
     return cached * (missing @ s.transpose(-1, -2)) - missing * (cached @ s)
 
 
@@ -124,6 +135,8 @@ class CacheAwareRouter(nn.Module):
         bonus `"diag_lowrank"`: residency * bonus_diag + (residency @ bonus_v) @ bonus_u.T   (rank `bonus_rank`)
         bonus `"stand_in"`:     residency * bonus_diag + `stand_in_shift(...)`: score moves from uncached experts the
                                 token wants to cached candidates that can replace them (rank `bonus_rank`)
+        bonus `"stand_in_no_d"`, `"stand_in_no_gained"`, `"stand_in_no_lost"`: ablations of `"stand_in"` without that part
+        bonus `"stand_in_only_gained"`, `"stand_in_only_lost"`: that half of the shift and no bonus_diag
         scale: softplus(standardized(features) @ scale_weights [+ hidden_state @ scale_hidden] + scale_bias),
                or 1 with no features and no hidden term. Features (see `FEATURES`):
           margin_to_cached  original k-th logit minus the best cached expert outside the top-k (can a miss be avoided
@@ -166,6 +179,8 @@ class CacheAwareRouter(nn.Module):
         bonus = self.config["bonus"]
         if bonus == "full":
             self.w_residency = nn.Parameter(torch.zeros(num_experts, num_experts, **f32))
+        elif bonus in NO_DIAG_BONUSES:
+            self.register_buffer("bonus_diag", torch.zeros(num_experts, **f32))  # stays 0
         else:
             self.bonus_diag = nn.Parameter(torch.zeros(num_experts, **f32))
         if bonus in LOW_RANK_BONUSES:
@@ -269,10 +284,10 @@ class CacheAwareRouter(nn.Module):
         out = residency * self.bonus_diag
         if kind == "diag_lowrank":
             out = out + (residency @ self.bonus_v) @ self.bonus_u.T
-        elif kind == "stand_in":
+        elif kind in STAND_IN_BONUSES:
             if hidden_logits is None:
                 raise ValueError("The stand_in bonus needs the original router's logits")
-            out = out + stand_in_shift(hidden_logits, residency, self.bonus_u, self.bonus_v)
+            out = out + stand_in_shift(hidden_logits, residency, self.bonus_u, self.bonus_v, *STAND_IN_BONUSES[kind])
         return out
 
     def token_scale(self, hidden_states: torch.Tensor, hidden_logits: torch.Tensor) -> torch.Tensor:

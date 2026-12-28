@@ -5,7 +5,8 @@ import json
 import pytest
 import torch
 
-from moe_offload.selector import FixedTau, TauSelector, keep_probs, load_selector, runs
+from moe_offload.gate import NO_DIAG_BONUSES
+from moe_offload.selector import FixedTau, FixedTheta, TauSelector, keep_probs, load_selector, runs
 from moe_offload.train.data import SequenceDataset
 from moe_offload.train.eviction import NEVER_STEPS, dense_probs
 from moe_offload.train.eviction_replay import LearnedReplay
@@ -407,3 +408,134 @@ def test_fixed_tau_training(dataset, bonus, checkpointing):
     assert load_selector(trainer.run_dir / "checkpoints" / "latest.pt").tau == 1
     trainer.fit()
     assert (trainer.run_dir / "scorer.pt").exists()
+
+
+# -- a weight threshold instead of a rank ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_fixed_theta_loads_by_weight(renormalize, tmp_path):
+    from moe_offload.selector import save_selector
+
+    logits, resident = 2 * torch.randn(200, EXPERTS), torch.rand(200, EXPERTS) > 0.5
+    selector = FixedTheta(LAYERS, K, 0.3, renormalize)
+    scores, index, cached = selector.scores(logits, resident, 0)
+    weights = torch.softmax(logits, -1).gather(-1, index)
+    if renormalize:
+        weights = weights / weights.sum(-1, keepdim=True)
+    want = (weights >= 0.3) | cached  # the rule as the exact evaluator writes it
+    want[:, 0] = True
+    tau = TauSelector.choose(scores, sample=True, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(runs(tau, cached), want) and len(tau.unique()) > 1
+    q = keep_probs(scores)
+    assert torch.equal((q == 1) | cached, want) and ((q == 0) | (q == 1)).all()
+    save_selector(selector, tmp_path / "s.pt")
+    again = load_selector(tmp_path / "s.pt")
+    assert isinstance(again, FixedTheta) and again.config == selector.config
+    with pytest.raises(ValueError, match="theta"):
+        FixedTheta(LAYERS, K, 0.0)
+
+
+def test_fixed_theta_settings(tmp_path):
+    for bad in ({"fixed_theta": 0.1, "fixed_tau": 2}, {"fixed_theta": 1.5},
+                {"fixed_theta": 0.1, "selector_train_gate": False}):
+        with pytest.raises(ValueError, match="fixed_theta"):
+            SelectorConfig(**settings(tmp_path, **bad))
+
+
+@pytest.mark.usefixtures("torch_kernels")
+@pytest.mark.parametrize("checkpointing", [False, True])
+def test_fixed_theta_training(dataset, checkpointing):
+    trainer = make(dataset, dataset / "run", fixed_theta=0.2, gate_bonus="stand_in", mask_iterations=2,
+                   gradient_checkpointing=checkpointing)
+    before = [p.detach().clone() for g in trainer.runtime.gates for p in g.residency_parameters()]
+    stream = trainer.train_data.stream(0)
+    out = trainer.train_step(stream)
+    assert 1.0 <= out["mean_tau"] < trainer.top_k and out["skip_rate"] > 0
+    out = trainer.train_step(stream)
+    assert "scorer_loss" in out and out["counted_miss"] < out["requested_miss"]
+    after = [p.detach() for g in trainer.runtime.gates for p in g.residency_parameters()]
+    assert any(not torch.equal(a, b) for a, b in zip(before, after))
+    trainer.save_checkpoint()
+    again = make(dataset, dataset / "again", fixed_theta=0.2, gate_bonus="stand_in", mask_iterations=2)
+    again.load_checkpoint(trainer.run_dir / "checkpoints" / "latest.pt")
+    assert again.selector_active and again.step == trainer.step
+
+
+@pytest.mark.usefixtures("torch_kernels")
+def test_fixed_theta_miss_term(dataset):
+    """The logged miss term is the sum of p (over the top-m candidates) of the uncached top-k experts theta loads."""
+    trainer = make(dataset, dataset / "run", fixed_theta=0.2, gate_bonus="stand_in")
+    seen = {}
+    import moe_offload.train.selector_joint as module
+
+    original = module.expected_miss_kept
+
+    def spy(record, masks, positions, keep, top_m=None):
+        value = original(record, masks, positions, keep, top_m=top_m)
+        layers = []
+        for layer in range(masks.shape[0]):
+            logits = record[layer]["logits"].float()
+            weights, index = torch.softmax(logits, -1).topk(trainer.top_k, dim=-1)
+            renormalize = trainer.runtime.gates[0].renormalize  # True on this Qwen-style model
+            loaded = (weights / weights.sum(-1, keepdim=True) if renormalize else weights) >= 0.2
+            loaded[:, 0] = True
+            loaded &= ~masks[layer].expand_as(logits).gather(-1, index)
+            m = logits.shape[-1] if top_m is None else top_m
+            p = weights / torch.softmax(logits, -1).topk(m, dim=-1).values.sum(-1, keepdim=True)
+            layers.append((p * loaded).sum(-1)[positions].mean())
+        seen["want"], seen["got"] = torch.stack(layers).mean().item(), value.item()
+        return value
+
+    module.expected_miss_kept = spy
+    try:
+        trainer.train_step(trainer.train_data.stream(0))
+    finally:
+        module.expected_miss_kept = original
+    assert seen["got"] == pytest.approx(seen["want"], abs=1e-5) and seen["got"] > 0
+
+
+# -- ablations ------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("torch_kernels")
+@pytest.mark.parametrize("bonus, features", [
+    *[(b, True) for b in ("stand_in_no_d", "stand_in_no_gained", "stand_in_no_lost", "diag")],
+    *[(b, False) for b in NO_DIAG_BONUSES]])
+def test_ablated_gates_train(dataset, bonus, features):
+    options = {} if features else {"gate_features": []}
+    trainer = make(dataset, dataset / "run", fixed_theta=0.2, gate_bonus=bonus, mask_iterations=2, **options)
+    before = {n: p.detach().clone() for n, p in trainer.runtime.gates[0].named_parameters()}
+    stream = trainer.train_data.stream(0)
+    for _ in range(3):
+        assert "mean_tau" in trainer.train_step(stream)
+    changed = {n for n, p in trainer.runtime.gates[0].named_parameters() if not torch.equal(p, before[n])}
+    assert changed >= {"bonus_u" if bonus in NO_DIAG_BONUSES else "bonus_diag", *(["scale_weights"] if features else [])}
+    if not features:
+        assert set(before) == {"w_hidden", "bonus_u", "bonus_v"}
+    if bonus in NO_DIAG_BONUSES:
+        assert not trainer.runtime.gates[0].bonus_diag.any()
+
+
+@pytest.mark.usefixtures("torch_kernels")
+def test_sequential_training(dataset):
+    from moe_offload.train.trainer import load_gate_checkpoint
+
+    common = dict(fixed_theta=0.2, gate_bonus="stand_in", mask_iterations=2)
+    first = make(dataset, dataset / "first", **common, joint_warmup_steps=1000)
+    first.fit()
+    assert not first.scorer_active and first.replay.use_lru  # the gate's stage: LRU to the end
+    path = str(first.run_dir / "checkpoints" / "latest.pt")
+
+    second = make(dataset, dataset / "second", **common, selector_train_gate=False, init_checkpoint=path)
+    load_gate_checkpoint(second.runtime, path)
+    state = lambda t: [p.detach().clone() for g in t.runtime.gates for _, p in g.state_dict().items()]  # noqa: E731
+    scorer = [p.detach().clone() for p in second.scorer.parameters()]
+    second.fit()
+    assert second.scorer_active and all(torch.equal(a, b) for a, b in zip(state(first), state(second)))
+    assert any(not torch.equal(a, b) for a, b in zip(scorer, second.scorer.parameters()))
+    lines = [json.loads(line) for line in open(second.run_dir / "metrics.jsonl")]
+    assert "scorer_loss" in lines[-1] and "val_kl" in lines[-1]  # validation still measures the loss
+    again = make(dataset, dataset / "again", **common, selector_train_gate=False, init_checkpoint=path)
+    again.load_checkpoint(second.run_dir / "checkpoints" / "latest.pt")
+    assert again.scorer_active and again.step == second.step
