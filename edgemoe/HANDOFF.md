@@ -18,17 +18,19 @@ The ablations in section 7 are suggestions, not an agreed plan: ask your user be
 Qwen3.6-35B-A3B, with a simple recipe: a new gate and the learned eviction trained together, the theta rule for skipping in
 training and serving, one lambda (0.5), and theta swept at serving to trace the curve. Section 10 has the method and numbers.
 
-**Done:** the full method on both models at cap 32; all ablations on DeepSeek cap 32; pilots of three simpler gates on
-DeepSeek. The learned skip selector of section 8 was trained, then dropped for a fixed rule.
+**Done:** the full method on both models at cap 32; all ablations on DeepSeek cap 32; 400-step pilots of three simpler gates
+on both models (sections 10.3 and 10.4). The learned skip selector of section 8 was trained, then dropped for a fixed rule.
 
-**In progress on FITCluster when this was written:** 400-step pilots of the three simpler gates on Qwen cap 32 (section 10.4),
-expected to finish that evening. Check that each folder has a `scorer.pt` (written when training ends) before copying it.
+**Running on FITCluster (2026-12-28, evening):** exact evaluations of the three Qwen pilots, theta 0.06 to 0.20. Results go to
+`outputs/runs/tau_gate_eval/exact_cap32_theta0.11_stand_in_{no_d,only_lost,only_gained}_s1_iter2_lam0.5_cap32.json`; copy `outputs/`
+after they finish, then compare with `compare_cap32.py`.
 
-**Open decision: which gate is final.** On DeepSeek, `z - lost` alone matches the full gate. On Qwen at step 200, having both
-`gained` and `lost` looked slightly better than either alone. Decide from the Qwen pilots, ideally with the exact evaluator.
+**Open decision: which gate is final.** On DeepSeek, `z - lost` alone matches the full gate. On Qwen it does not so far: at step
+400 its loss is 4.6% above the full gate's, while `z + gained - lost` (no s, no d * r) is within 1.5%. That last one is close to the
+full gate on both models, so it is the leading candidate. Confirm with the exact evaluator on Qwen first.
 
-**Next steps. None is approved yet: ask the user before starting one.**
-1. Compare the Qwen pilots at step 400, then evaluate them exactly.
+**Next steps. None after the first is approved yet: ask the user before starting one.**
+1. Read the exact evaluations of the three Qwen pilots (running, see above) and choose the gate.
 2. Train the chosen gate for the full 1,000 steps on both models, with a second seed.
 3. Give CECAR the theta rule too, on DeepSeek cap 32. Ours uses theta and CECAR uses tau, so part of our lead may come from
    the rule. The code does not support it yet, and the trained CECAR scorer must be copied from Spartan or retrained (9.2).
@@ -510,12 +512,13 @@ here, so don't claim much for it from DeepSeek alone. All of this is one seed: r
 | gate | step 200 | step 400 |
 |---|---|---|
 | Full gate | 0.0645 / 0.0224 / 12.4% | 0.0609 / 0.0254 / 11.2% |
-| gained and lost | 0.0652 / 0.0218 / 12.7% | pending |
-| only gained | 0.0667 / 0.0208 / 13.1% | pending |
-| only lost | 0.0669 / 0.0213 / 13.3% | pending |
+| gained and lost | 0.0652 / 0.0218 / 12.7% | 0.0618 / 0.0246 / 11.6% |
+| only gained | 0.0667 / 0.0208 / 13.1% | 0.0643 / 0.0220 / 12.3% |
+| only lost | 0.0669 / 0.0213 / 13.3% | 0.0637 / 0.0228 / 12.7% |
 
 Runs: `outputs/runs/tau_gate/theta0.11_stand_in_{no_d,only_gained,only_lost}_s1_iter2_lam0.5_cap32/`; numbers in `metrics.jsonl`.
-Don't decide on approximate validation alone: for one DeepSeek pilot it showed a KL of 0.040 where the exact evaluator
+The gates sit at different KL, so their miss rates can't be compared directly; the loss can, as lambda is the same. The gates
+with one term may also just learn more slowly. Don't decide on approximate validation alone: for one DeepSeek pilot it showed a KL of 0.040 where the exact evaluator
 gave 0.027.
 
 **10.5 Related work to cite or compare.** CECAR (2611.20119), Prefetch-Steered Routing (2610.34721) and CCAMoE (2611.28550) raise
