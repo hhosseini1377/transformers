@@ -1,35 +1,50 @@
 # edgemoe handoff: project memory for a new Claude session
 
-Written 2026-12-15, updated 2026-12-21 for the move of the training runs to another cluster. For a collaborator and
-for any new Claude session. It records what the code and README don't: the goal, the findings so far, how to read the
-numbers, and the traps. It is background, not permission: confirm jobs, deletions and pushes with your own user. Check
-that a file or flag still exists before relying on it.
+Written 2026-12-15, updated 2026-12-21 (move from Spartan to FITCluster) and 2026-12-28 (move from FITCluster to the next
+cluster). For a collaborator and for any new Claude session. It records what the code and README don't: the goal, the
+findings so far, how to read the numbers, and the traps. It is background, not permission: confirm jobs, deletions and
+pushes with your own user. Check that a file or flag still exists before relying on it.
+
+**What is current:** sections 0, 3, 9 and 10. Sections 1, 2, 4 and 8 describe the earlier method and the baselines and are
+still correct as history. Sections 5 to 7 are about Spartan.
 
 **To the Claude session reading this:** read this file, then [README.md](README.md). Save the parts you need to your own
 memory, or re-read this file at the start of each session. The current task is in section 0.
 The ablations in section 7 are suggestions, not an agreed plan: ask your user before starting one.
 
-## 0. Current status and next steps (2026-12-21)
+## 0. Current status and next steps (2026-12-28)
 
-**Current task:** train the factored gate, the eviction scorer and a new per-token skip selector together (section 8) on
-DeepSeek-V2-Lite: caps 16 and 32, lambda 0.1, 0.5, 1.0, 2.0, so 8 runs. The user chose the factored gate only; the
-original-router variant (`GATE=orig`) is implemented but not wanted now.
+**Goal:** a paper showing fewer cache misses than CECAR (NeurIPS 2026) at the same output quality, on DeepSeek-V2-Lite and
+Qwen3.6-35B-A3B, with a simple recipe: a new gate and the learned eviction trained together, the theta rule for skipping in
+training and serving, one lambda (0.5), and theta swept at serving to trace the curve. Section 10 has the method and numbers.
 
-**State:** the code is committed, and the tests pass on CPU (234 passed, 20 GPU tests skipped). An 8-step smoke test ran
-on the real model. **None of the 8 runs has trained yet.** On Spartan they were queued as job 37321390
-(`feit-gpu-a100`): cancel it if training moves, so nothing runs twice.
+**Done:** the full method on both models at cap 32; all ablations on DeepSeek cap 32; pilots of three simpler gates on
+DeepSeek. The learned skip selector of section 8 was trained, then dropped for a fixed rule.
 
-**Next steps:**
-1. Set up the new cluster (section 9) and run the smoke test there.
-2. Train the 8 runs (section 9).
-3. Evaluate each with the exact evaluator (section 8).
-4. Compare at equal KL with **factored gate + fixed tau** (the bar to beat) and the exact CECAR. Those results already
-   exist, so they don't need re-running.
-5. If it works: Qwen at caps 32 and 64. The exact CECAR also still has to be trained for Qwen.
+**In progress on FITCluster when this was written:** 400-step pilots of the three simpler gates on Qwen cap 32 (section 10.4),
+expected to finish that evening. Check that each folder has a `scorer.pt` (written when training ends) before copying it.
+
+**Open decision: which gate is final.** On DeepSeek, `z - lost` alone matches the full gate. On Qwen at step 200, having both
+`gained` and `lost` looked slightly better than either alone. Decide from the Qwen pilots, ideally with the exact evaluator.
+
+**Next steps. None is approved yet: ask the user before starting one.**
+1. Compare the Qwen pilots at step 400, then evaluate them exactly.
+2. Train the chosen gate for the full 1,000 steps on both models, with a second seed.
+3. Give CECAR the theta rule too, on DeepSeek cap 32. Ours uses theta and CECAR uses tau, so part of our lead may come from
+   the rule. The code does not support it yet, and the trained CECAR scorer must be copied from Spartan or retrained (9.2).
+4. Plain-penalty gate: one learned number per layer in place of the learned pairs U, V. This tests whether learned
+   replaceability is needed at all, which is the main novelty claim. Needs code.
+5. Qwen ablations: LRU against our eviction, and sequential against simultaneous training (cap 64 showed the largest gap
+   before).
+6. Downstream accuracy. We only have KL. CECAR reports HumanEval, MBPP, GPQA-Diamond and MATH-500. Plan: new files
+   `scripts/eval_tasks.py` (every method writes its own answers through `ExactEvaluator.generate`, `rules="authors"`) and
+   `scripts/score_tasks.py`; leave `check_cecar.py` alone, it reproduces CECAR's Table 1. HumanEval on DeepSeek first: at most
+   about 10 A100-hours.
+7. An exact CECAR on Qwen. Only our tuned `hybrid` variant exists there.
 
 **How the user wants to work:** explain a design before changing code; prefer adding code to modifying it; never delete
-anything without asking; compare against the *exact* CECAR, not a tuned variant; check `nvidia-smi` before using a shared
-GPU node.
+anything without asking; compare against the *exact* CECAR, not a tuned variant; try a short pilot before a full training; keep
+the method simple; check `nvidia-smi` before using a shared GPU node.
 
 ## 1. The project in one minute
 
@@ -49,7 +64,7 @@ routers with LRU, a training-free fixed bias, and ReMoE (router fine-tuning).
 | Qwen3.6-35B-A3B (`MODEL=qwen`) | 40 | 256 | 8 | 32, 64 (LRU gates also at 48) |
 | DeepSeek-V2-Lite-Chat (`MODEL=deepseek`) | 26 (layer 0 is dense) | 64 | 6 | 16, 32 |
 
-## 2. The method
+## 2. The earlier method (the "previous simultaneous" baseline; the current one is in section 10)
 
 **Gate** (`moe_offload/gate.py`), per token with hidden state `h` and cache mask `r` (1 = cached):
 
@@ -137,7 +152,7 @@ Not done yet:
 - GSM8K: the datasets are built for both models. Qwen has offloaded benchmarks (`outputs/runs_gsm8k/`); learned eviction and
   DeepSeek have not been evaluated on it.
 
-## 5. Where things are (on Spartan)
+## 5. Where things are on Spartan
 
 Project root on Spartan: `/data/gpfs/projects/punim2662/transformers` (called `$MAIN` below). You need access to project
 punim2662.
@@ -340,74 +355,174 @@ the current selector to keep it simple, and is the first thing to add if the sel
 
 ## 9. Moving to another cluster
 
-**1. Code.** Clone; `src/transformers` in the same repo is required.
+Written for a move away from FITCluster, where the repo is `/home/adeltoosi/transformers` and `outputs`, `data` and the models
+are links into `/nfsdata`. If the new cluster is Spartan, see the note at the end.
+
+**9.1 Code.** `src/transformers` in the same repo is required.
 
 ```bash
 git clone git@github.com:hhosseini1377/transformers.git && cd transformers
 ```
 
-**2. Files that are not in git.** From the repo root, with `SRC=<user>@<spartan-login>:/data/gpfs/projects/punim2662/transformers`:
+**9.2 Files that are not in git.** From the repo root on the new cluster. The slash at the end of each source matters: it
+copies what a link points to, not the link.
 
 ```bash
-mkdir -p models_files data/deepseek_v2_lite_chat outputs/runs/deepseek_v2_lite_chat
-# required to train on DeepSeek
-rsync -avP $SRC/models_files/DeepSeek-V2-Lite-Chat models_files/                    # 30 GB (also on Hugging Face)
-rsync -avP $SRC/data/deepseek_v2_lite_chat/chat_v1 data/deepseek_v2_lite_chat/      # 14 MB
-# results, baseline checkpoints and comparison scripts
-rsync -avP --exclude remoe $SRC/outputs/runs/deepseek_v2_lite_chat/ outputs/runs/deepseek_v2_lite_chat/   # ~500 MB
-rsync -avP $SRC/outputs/runs/cecar $SRC/outputs/runs/reports outputs/runs/
-rsync -avP $SRC/outputs/claude_checks outputs/                                      # 1 MB
+SRC=<user>@<fitcluster-login>:/home/adeltoosi/transformers
+mkdir -p outputs data/chat_v1 data/deepseek_v2_lite_chat/{chat_v1,gsm8k_v1} data/gsm8k_v1 \
+    data/deepseek_v2_lite_chat/traces/cecar_triviaqa models_files/{DeepSeek-V2-Lite-Chat,Qwen3.6-35B-A3B}
+rsync -avP $SRC/outputs/ outputs/                                                               # 0.9 GB: all runs and results
+rsync -avP $SRC/data/chat_v1/ data/chat_v1/                                                     # 14 MB, Qwen
+rsync -avP $SRC/data/deepseek_v2_lite_chat/chat_v1/ data/deepseek_v2_lite_chat/chat_v1/         # 14 MB, DeepSeek
+rsync -avP $SRC/data/deepseek_v2_lite_chat/traces/cecar_triviaqa/ data/deepseek_v2_lite_chat/traces/cecar_triviaqa/  # 40 MB
+rsync -avP $SRC/models_files/DeepSeek-V2-Lite-Chat/ models_files/DeepSeek-V2-Lite-Chat/         # 31 GB (also on Hugging Face)
+rsync -avP $SRC/models_files/Qwen3.6-35B-A3B/ models_files/Qwen3.6-35B-A3B/                     # 68 GB (also on Hugging Face)
 ```
 
-Copy the dataset, don't rebuild it: its answers were generated by the model, and different answers would break the comparison
-with the results above. For Qwen add `models_files/Qwen3.6-35B-A3B` (67 GB) and `data/chat_v1` (14 MB).
-Leave behind `data/*/traces` (22 GB for DeepSeek; only for training scorers offline) and `outputs/selector_study` (17 GB).
+- Copy the datasets, don't rebuild them: the models wrote the answers, and other answers would break every comparison.
+- `gsm8k_v1` (both models, 9 MB) is optional. The other traces (9 GB) are only for training scorers offline.
+- **Only on Spartan:** the trained CECAR scorers (`outputs/runs/deepseek_v2_lite_chat/cecar/`, `outputs/runs/cecar/`), the
+  earlier gates and ReMoE runs (`factored_lru/`, `factored_learned_evict/`, `remoe/`) and their result files. FITCluster has only
+  their numbers, in `outputs/runs/reports/baselines_and_knobs.md`. Without Spartan, retrain CECAR's scorer with
+  `scripts/train_cecar.py --variant paper` on the `cecar_triviaqa` traces.
 
-**3. Environment.** Rebuild it; a copied conda folder won't work, and on Spartan many packages, torch included, come from
-`~/.local` rather than the environment. Versions there: Python 3.11.17, torch 2.9.1+cu129, accelerate 1.8.1, safetensors
-0.8.0, tokenizers 0.23.3, huggingface_hub 1.33.0, numpy 2.2.6, PyYAML 6.0.2, datasets 3.6.0, einops 0.8.1, triton 3.5.1,
-pytest 9.1.1. Qwen also uses flash-linear-attention 0.5.2 and causal-conv1d 1.7.0.
+**9.3 Environment.** Rebuild it. Versions on FITCluster: Python 3.11.6, torch 2.9.1+cu129, accelerate 1.15.0, datasets 5.2.0,
+numpy 2.4.6, safetensors 0.8.0, tokenizers 0.23.2, huggingface_hub 1.33.0, einops 0.8.2, triton 3.5.1, PyYAML 6.0.3, matplotlib
+3.11.2, pytest 8.4.2. Qwen also uses flash-linear-attention 0.5.2. The newer job scripts expect the environment in `.venv`.
 
 ```bash
+python3.11 -m venv .venv && source .venv/bin/activate
 pip install -e . && pip install -e edgemoe     # after torch and the packages above
 ```
 
-**4. Paths.** Spartan paths are written into the configs and job scripts, and into the saved method lists:
+**9.4 Paths.** The configs, job scripts, saved method lists and run configs hold absolute paths. Train logs too, and some
+scripts read the run folder from them. From the repo root:
 
 ```bash
-export PY=$(which python); OLD=/data/gpfs/projects/punim2662
-grep -rl "$OLD" edgemoe/configs edgemoe/slurm outputs/runs/*/methods outputs/runs/*/*/methods 2>/dev/null \
-    | xargs sed -i "s|$OLD/conda-envs/edgemoe/bin/python|$PY|g; s|$OLD/transformers|$(pwd -P)|g"
+NEW=$(pwd -P); OLD=/data/gpfs/projects/punim2662
+{ grep -rlE "/home/adeltoosi/transformers|$OLD" edgemoe/configs edgemoe/slurm
+  grep -rlE "/home/adeltoosi/transformers|$OLD" outputs/runs --include=*.json --include=*.yaml --include=train.log; } \
+    | xargs sed -i "s|/home/adeltoosi/transformers|$NEW|g; s|$OLD/conda-envs/edgemoe/bin/python|$NEW/.venv/bin/python|g; s|$OLD/transformers|$NEW|g"
 ```
 
-Then edit by hand in `edgemoe/slurm/train_selector_joint.sbatch` and `train_selector_joint_all.sbatch`: partition, QoS, account,
-GPU type, and the `module` / `conda activate` lines (first script only). Remove the `my-job-stats` line, a Spartan tool.
-Keep these edits out of `main`: they would break the scripts on Spartan.
+A run copied unfinished can be resumed after this. Then edit by hand in the job scripts you use: `--partition`, `--qos`, `--exclude`,
+`--gres`, account and any `module` lines. Keep these edits out of `main`.
 
-**5. Check, then train.**
+**9.5 Check, then train.**
 
 ```bash
-PYTHONPATH=$PWD/edgemoe:$PWD/src $PY -c "import moe_offload, transformers; print(moe_offload.__file__, transformers.__file__)"
-(cd edgemoe && $PY -m pytest tests -q)         # on a GPU node, so the GPU tests run too
-
-# smoke test, a few minutes on one GPU; watch nvidia-smi for the peak memory
-MODEL=deepseek CAP=32 LAM=0.5 TAG=smoke STEPS=8 START=4 \
-    EXTRA="joint_warmup_steps=2 eval_every=4 eval_sequences=4" sbatch edgemoe/slurm/train_selector_joint.sbatch
-
-# all 8 runs in one job: one run per GPU, about 20 h on 4 A100s
-MODEL=deepseek sbatch edgemoe/slurm/train_selector_joint_all.sbatch
-# or a single run
-MODEL=deepseek CAP=32 LAM=0.5 sbatch edgemoe/slurm/train_selector_joint.sbatch
+python -c "import moe_offload, transformers; print(moe_offload.__file__, transformers.__file__)"    # both in this clone
+(cd edgemoe && python -m pytest tests -q)      # on a GPU node, so the GPU tests run too
+python outputs/runs/deepseek_v2_lite_chat/ablations/compare.py    # must print the ablation table of 10.3
+python outputs/runs/tau_gate_eval/compare_cap32.py                # must print the Qwen rows of 10.2
+CHECK=1 VARIANTS="only_lost only_gained" sbatch edgemoe/slurm/train_gate_parts.sbatch    # 4 steps on the real model
 ```
 
-- **Always set `MODEL=deepseek`** for the single-run script: its default is Qwen.
-- Submitting again resumes unfinished runs from their last checkpoint (every 100 steps) and skips finished ones.
-- Without Slurm, both scripts also run with `bash` on GPUs you hold.
-- Training logs: `<runs>/selector_joint/sel_gate_lam<l>_cap<C>/train.log`; its "run directory" line names the folder with
-  `metrics.jsonl`, the checkpoints, `scorer.pt` and `selector.pt`.
-- A run's config stores absolute paths, so a half-finished run can't be resumed on another cluster without editing its
-  `config.json`.
+| job | script | GPUs | time |
+|---|---|---|---|
+| DeepSeek training, 2 runs side by side | `train_ablation.sbatch`, `train_gate_parts.sbatch` | 1 A100 80 GB | ~8 h for 1,000 steps |
+| DeepSeek exact evaluation, 9 thetas | `eval_ablation.sbatch` | 1 A100 | 40-50 min |
+| Qwen training | `train_tau_gate_qwen.sbatch` | 2 A40 48 GB | ~14 h for 1,000 steps |
+| Qwen exact evaluation | `eval_tau_gate_qwen.sbatch` | 2 A40 | ~2.5 h |
 
-**6. The Claude conversation (optional).** Claude Code keeps it under `~/.claude/projects/<name>/`, where `<name>` is
-the repo's full path with every non-alphanumeric character replaced by a dash. Copy the contents of that folder to the folder with the new path's name on the new cluster, then run
-`claude --resume` from the repo root. Otherwise start a new session and have it read this file.
+- Submitting again continues a run from its last checkpoint. A larger `STEPS` extends it: the learning rate is constant, so a
+  400-step pilot is the first part of a 1,000-step run. (`train_ablation.sbatch` continues, but cannot extend.)
+- Never edit a script that a running job's bash is still reading (one called by `bash` inside a job).
+- The scorer's replay buffer is not in the checkpoints; it refills after a resume.
+- FITCluster only: A100 jobs over an hour below 50% GPU use get cancelled, so two DeepSeek runs share one GPU.
+
+**9.6 The Claude conversation (optional).** Claude Code keeps it under `~/.claude/projects/<name>/`, where `<name>` is the
+repo's full path with every non-alphanumeric character replaced by a dash. Copy the contents of that folder (21 MB) to the
+folder with the new path's name on the new cluster, then run `claude --resume` from the repo root. Otherwise start a new
+session and have it read this file.
+
+**If the new cluster is Spartan:** models, data and the baselines are already there. Run `git pull`, then copy only `outputs/`, with
+`--dry-run` first to see that nothing there gets overwritten. In 9.4 change only the `/home/adeltoosi/transformers` paths, and
+point the newer job scripts at the conda Python instead of `.venv/bin/python`.
+
+## 10. The current method and its results (2026-12-28)
+
+**10.1 Method**
+
+*Gate* (`gate_bonus=stand_in` in `moe_offload/gate.py`). Per token, over its 16 best experts by the original logits `z`:
+
+    score_e = z_e + s * ( d_e * r_e + gained_e - lost_e )
+    want_i   = p_i / p_top1                 how much the token wants expert i (detached)
+    S[j, i]  = max(U V^T, 0)[j, i]          how well expert j replaces expert i (learned, rank 8)
+    lost_i   = want_i * sum over cached j of S[j, i]           for uncached i
+    gained_j = sum over uncached i of want_i * S[j, i]         for cached j
+
+`r` = 1 if cached, `d` = one bonus per expert, `s` = the per-token strength of section 2. In words: an uncached expert loses score
+when good replacements for it are cached. Simpler gates: `stand_in_only_lost` (z - lost), `stand_in_only_gained`,
+`stand_in_no_d` with `gate_features=[]` (z + gained - lost, called gained_lost).
+
+*Theta rule* (`fixed_theta`, `FixedTheta` in `moe_offload/selector.py`): an uncached top-k expert is loaded only if its mixing
+weight is at least theta. The top-ranked expert always runs, and so do cached ones. Trained with theta 0.05 on DeepSeek (about
+tau 3) and 0.11 on Qwen (about tau 4), then swept at serving.
+
+*Training*: gate and scorer together (`train_selector_joint.py`), `KL + lambda * sum of p_e over the uncached experts that would be
+loaded`, `miss_loss=top_m`, `mask_iterations=2`, 1,000 steps, lr 1e-3; LRU until step 200, then the scorer evicts.
+
+**10.2 Results, cap 32, exact evaluator, 64 sequences, seed 0.** Misses per token at equal KL, lower is better, interpolated on
+the lower convex hull. For the miss rate over all requests divide by 156 (DeepSeek) or 320 (Qwen).
+
+| DeepSeek | KL 0.02 | 0.03 | 0.04 | 0.05 | 0.06 |
+|---|---|---|---|---|---|
+| **Full gate, theta** | 15.7 | 10.3 | 8.3 | 6.6 | 5.5 |
+| **z - lost, theta (400 steps)** | 15.4 | 10.4 | 8.0 | 6.5 | 5.4 |
+| Previous simultaneous, tau | 20.6 | 14.7 | 11.9 | 9.7 | 8.3 |
+| CECAR exact, `paper`, tau | - | 20.0 | 15.1 | 12.9 | 10.7 |
+| Fixed bias, LRU, no skipping | 37.1 | 32.7 | 29.9 | 28.1 | 26.3 |
+
+| Qwen | KL 0.02 | 0.03 | 0.04 | 0.05 | 0.06 |
+|---|---|---|---|---|---|
+| **Full gate, theta** | 32.6 | 20.5 | 15.2 | 12.3 | 10.2 |
+| Previous simultaneous, tau | 37.6 | 25.9 | 19.9 | 16.2 | 13.7 |
+| Original routers + learned eviction, tau | 35.5 | 27.0 | 21.7 | 18.3 | 14.8 |
+| CECAR `hybrid` (ours, tuned), tau | 38.7 | 30.2 | 24.4 | 21.1 | 18.0 |
+
+- Against CECAR at KL 0.03-0.06: 45-49% fewer misses on DeepSeek and 32-44% fewer on Qwen, there against our tuned variant.
+- On Qwen at KL 0.015 or below we are not ahead of the original routers with learned eviction.
+- ReMoE has one DeepSeek point, approximate evaluator: KL 0.125, miss rate 20.0% with learned eviction, 24.6% with LRU.
+- The baselines use tau or no skipping, ours theta. Say so, or give them theta too.
+
+**10.3 Ablations, DeepSeek cap 32, lambda 0.5, seed 0.** Change in misses against the full gate at equal KL:
+
+| variant | KL 0.02 | 0.03 | 0.04 | 0.05 | 0.06 |
+|---|---|---|---|---|---|
+| no s | +1% | +1% | +1% | +1% | +1% |
+| no d * r | -3% | -3% | -3% | -3% | -5% |
+| no lost | +4% | +7% | +7% | +10% | +10% |
+| no gained | -4% | -4% | -6% | -5% | -6% |
+| neither lost nor gained | +2% | +7% | +6% | +8% | +7% |
+| sequential training | +3% | +5% | +3% | +2% | +2% |
+| LRU, gate trained with LRU | +36% | +39% | +36% | +36% | +39% |
+| LRU only at serving | +34% | +35% | +33% | +34% | +37% |
+| pilot, 400 steps: only lost | -2% | +1% | -4% | -1% | -1% |
+| pilot, 400 steps: gained and lost | -1% | +2% | -2% | +1% | +1% |
+| pilot, 400 steps: only gained | -1% | +5% | +1% | +6% | +7% |
+
+Learned eviction contributes most. Of the gate's parts only `lost` clearly matters. Training the two together is worth just 2-5%
+here, so don't claim much for it from DeepSeek alone. All of this is one seed: read the direction, not the exact percent.
+
+**10.4 Qwen pilots** (cap 32, theta 0.11, lambda 0.5, 400 steps), approximate validation, loss / KL / miss rate:
+
+| gate | step 200 | step 400 |
+|---|---|---|
+| Full gate | 0.0645 / 0.0224 / 12.4% | 0.0609 / 0.0254 / 11.2% |
+| gained and lost | 0.0652 / 0.0218 / 12.7% | pending |
+| only gained | 0.0667 / 0.0208 / 13.1% | pending |
+| only lost | 0.0669 / 0.0213 / 13.3% | pending |
+
+Runs: `outputs/runs/tau_gate/theta0.11_stand_in_{no_d,only_gained,only_lost}_s1_iter2_lam0.5_cap32/`; numbers in `metrics.jsonl`.
+Don't decide on approximate validation alone: for one DeepSeek pilot it showed a KL of 0.040 where the exact evaluator
+gave 0.027.
+
+**10.5 Related work to cite or compare.** CECAR (2611.20119), Prefetch-Steered Routing (2610.34721) and CCAMoE (2611.28550) raise
+cached experts. BuddyMoE (2511.10054) swaps missing experts for similar cached ones from an offline table: the closest. Wu et
+al. (2609.04895) and MELINOE (2602.11192) fine-tune for reuse. None of those read penalises uncached experts by a learned
+replaceability. The user still wants to read Wu et al. in full.
+
+**10.6 Where the results are.** `outputs/runs/deepseek_v2_lite_chat/ablations/` (`compare.py`, `exact_*.json`),
+`outputs/runs/deepseek_v2_lite_chat/tau_gate_eval/`, `outputs/runs/tau_gate_eval/` (Qwen, `compare_cap32.py`, plots),
+`outputs/runs/reports/baselines_and_knobs.md` (all baselines).
